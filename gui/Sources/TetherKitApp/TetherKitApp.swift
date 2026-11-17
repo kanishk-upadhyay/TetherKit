@@ -154,27 +154,24 @@ private struct MainWindowRoot: View {
                     return
                 }
                 model.windowDidAppear()
-                // 窗口在，程序坞图标就该在（从菜单栏重新打开时恢复它）。
-                NSApp.setActivationPolicy(.regular)
             }
             .onDisappear {
                 model.windowDidDisappear()
-                // 关掉窗口就退到「仅菜单栏」：常驻小工具挂着一个没有窗口的
-                // 程序坞图标只会让人想去点它。轮询与会话都不受影响。
-                NSApp.setActivationPolicy(.accessory)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
+                guard let window = notification.object as? NSWindow,
+                      window.identifier?.rawValue == "main" || window.title == "TetherKit" else {
+                    return
+                }
+                model.windowDidDisappear()
             }
     }
 }
 
-/// 从「仅菜单栏」的后台模式回到前台并显示主窗口。
-///
-/// 顺序是刻意的：先在模型上登记（否则 MainWindowRoot 的拦截会把窗口当成擅自
-/// 复活关掉）；激活策略必须在 openWindow **之前**改回 .regular，否则新窗口可能
-/// 落到别的应用后面；最后再 activate 把焦点抢过来。
+/// 从菜单栏唤起并显示主窗口。
 @MainActor
 func presentMainWindow(_ model: AppModel, _ openWindow: OpenWindowAction) {
     model.expectWindowPresentation()
-    NSApp.setActivationPolicy(.regular)
     openWindow(id: "main")
     NSApp.activate(ignoringOtherApps: true)
 }
