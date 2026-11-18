@@ -121,7 +121,20 @@ final class AppModel {
     var requestedMTU: UInt32 = 1500
     var adoptDeviceMAC: Bool = true
     /// 网络配置表单。
-    var networkConfiguration: NetworkConfiguration = .dhcp
+    private static let defaultRouteDefaultsKey = "TetherKitSetDefaultRoute"
+    var networkConfiguration: NetworkConfiguration = {
+        var config = NetworkConfiguration.dhcp
+        if UserDefaults.standard.object(forKey: "TetherKitSetDefaultRoute") != nil {
+            config.setDefaultRoute = UserDefaults.standard.bool(forKey: "TetherKitSetDefaultRoute")
+        } else {
+            config.setDefaultRoute = true
+        }
+        return config
+    }() {
+        didSet {
+            UserDefaults.standard.set(networkConfiguration.setDefaultRoute, forKey: Self.defaultRouteDefaultsKey)
+        }
+    }
     /// 会话建立后是否自动应用当前上网方式配置。
     var autoApplyNetwork: Bool = {
         if UserDefaults.standard.object(forKey: "TetherKitAutoApplyNetwork") != nil {
@@ -176,10 +189,6 @@ final class AppModel {
 
     /// 主窗口当前是否可见。只影响轮询节奏；程序坞图标策略在视图层处理。
     private var isWindowVisible = true
-
-    /// 最近一次「明确要求显示主窗口」的时刻。初始值 = 现在，因为 App 启动本身
-    /// 就是一次合法的窗口展示。
-    private var windowPresentationRequestedAt = ContinuousClock.now
 
     /// 缓存的授权令牌。为 nil 表示下次特权操作需要弹框。
     ///
@@ -253,6 +262,10 @@ final class AppModel {
 
     private static let languageDefaultsKey = "TetherKitLanguagePreference"
 
+    init() {
+        start()
+    }
+
     func start() {
         guard pollingTask == nil else { return }
         restoreLanguagePreference()
@@ -285,23 +298,6 @@ final class AppModel {
     /// 主窗口关闭。App 转入后台模式，轮询继续（菜单栏靠它喂数据）但会放慢。
     func windowDidDisappear() {
         isWindowVisible = false
-    }
-
-    /// 登记「接下来这次主窗口展示是我们主动要求的」。
-    ///
-    /// App 启动时（初始化默认值）与「打开主窗口」按钮各登记一次。
-    func expectWindowPresentation() {
-        windowPresentationRequestedAt = ContinuousClock.now
-    }
-
-    /// 这次窗口出现是不是我们自己要求的。
-    ///
-    /// SwiftUI 会在「无窗口的 App 被激活」时（点菜单栏图标就会触发）擅自重建
-    /// Window 场景，那种复活必须当场关掉。用时间窗而不是一次性标志来判定：
-    /// 「3 秒内登记过」就算数 —— 一次性标志在「窗口已开着时再点打开」这类
-    /// 路径上会残留，时间窗天然自愈。
-    func isWindowPresentationExpected() -> Bool {
-        ContinuousClock.now - windowPresentationRequestedAt < .seconds(3)
     }
 
     /// 当前该用的轮询间隔。
@@ -383,6 +379,11 @@ final class AppModel {
             hasAutoAppliedNetwork = true
             Task {
                 await applyNetworkConfiguration()
+                if !networkState.hasAddress {
+                    // 若 DHCP 服务端响应较慢，等待 2 秒后允许重新尝试
+                    try? await Task.sleep(for: .seconds(2))
+                    hasAutoAppliedNetwork = false
+                }
             }
         }
     }
@@ -427,13 +428,9 @@ final class AppModel {
             transmitPacketsPerSecond: Double(fresh.txFrames &- previous.txFrames) / seconds)
 
         throughput = sample
-        if isWindowVisible {
-            throughputHistory.append(sample)
-            if throughputHistory.count > Self.historyCapacity {
-                throughputHistory.removeFirst(throughputHistory.count - Self.historyCapacity)
-            }
-        } else if !throughputHistory.isEmpty {
-            throughputHistory.removeAll(keepingCapacity: true)
+        throughputHistory.append(sample)
+        if throughputHistory.count > Self.historyCapacity {
+            throughputHistory.removeFirst(throughputHistory.count - Self.historyCapacity)
         }
     }
 
