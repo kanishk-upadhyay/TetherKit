@@ -36,9 +36,9 @@ enum Design {
     /// 显示 —— 也要放得下。
     enum Window {
         static let minWidth: CGFloat = 900
-        static let minHeight: CGFloat = 700
+        static let minHeight: CGFloat = 740
         static let defaultWidth: CGFloat = 990
-        static let defaultHeight: CGFloat = 780
+        static let defaultHeight: CGFloat = 820
     }
 
     // MARK: - 状态色
@@ -90,7 +90,8 @@ enum Design {
         if lower.contains("libusb_error_no_device")
             || lower.contains("keep-alive failure")
             || lower.contains("treating the link as dead")
-            || lower.contains("device not found") {
+            || lower.contains("device not found")
+            || lower.contains("device disconnected") {
             return L(.errorDeviceDisconnected)
         }
         if lower.contains("libusb_error_access") || lower.contains("permission denied") {
