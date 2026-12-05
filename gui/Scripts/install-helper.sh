@@ -79,6 +79,51 @@ chown root:wheel "${PLIST_PATH}"
 chmod 644 "${PLIST_PATH}"
 
 # ------------------------------------------------------------------------------
+# 授权规则
+#
+# 日常操作（连接 / 断开 / 配网）不该每 5 分钟重新输一次密码。系统内置的
+# system.privilege.admin 是 shared=false / timeout=300，做不到这一点；照抄
+# 系统自己的 system.preferences 写一条 TetherKit 专用的共享权利：
+# 认证一次之后凭据留在 securityd 里，App 重启也仍然有效。
+#
+# 写失败不算安装失败：App 会自动退回 system.privilege.admin（行为与修复前
+# 一致），只是仍会周期性弹框。把失败明说出来，别让用户以为「更新了还在弹」。
+# ------------------------------------------------------------------------------
+CONTROL_RIGHT="com.tetherkit.control"
+log "配置授权规则 ${CONTROL_RIGHT}"
+if /usr/bin/security authorizationdb write "${CONTROL_RIGHT}" >/dev/null <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>allow-root</key>
+	<true/>
+	<key>authenticate-user</key>
+	<true/>
+	<key>class</key>
+	<string>user</string>
+	<key>group</key>
+	<string>admin</string>
+	<key>session-owner</key>
+	<false/>
+	<key>shared</key>
+	<true/>
+	<key>timeout</key>
+	<integer>2147483647</integer>
+	<key>tries</key>
+	<integer>10000</integer>
+	<key>version</key>
+	<integer>0</integer>
+</dict>
+</plist>
+PLIST
+then
+  log "授权规则已写入（首次连接认证一次，之后不再弹框）"
+else
+  printf '\033[33m警告：\033[0m无法写入授权规则；连接时仍会周期性要求密码\n' >&2
+fi
+
+# ------------------------------------------------------------------------------
 # 注册
 # ------------------------------------------------------------------------------
 log "注册 LaunchDaemon"

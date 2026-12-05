@@ -158,7 +158,8 @@ gui/
    `gui/Tests/TetherKitIPCTests/AuthorizationTests.swift` 把这个行为钉住了，
    两条用例都不弹授权框，可以进 CI。
 
-**令牌必须缓存复用，否则每个操作都要用户重新认证一次。**
+**日常操作走自定义的共享权利，不靠 5 分钟缓存。**
+
 `system.privilege.admin` 的实测参数（`security authorizationdb read`）：
 
 | 字段 | 值 | 含义 |
@@ -166,9 +167,25 @@ gui/
 | `shared` | `false` | 凭据**不跨 AuthorizationRef 共享**。每次 `AuthorizationCreate` 建新 ref 就必然重新认证 |
 | `timeout` | `300` | 但同一个 ref 上的凭据 5 分钟内有效 |
 
-所以 App 缓存 `AuthorizationToken` 复用：第一次操作弹一次框，之后 5 分钟内
-「配网络」「断开」都不再打扰用户。过期后 helper 的复核会失败并把应答的第二个
-参数置为 `true`，App 据此丢弃缓存、重新弹一次框、把这次操作重试一遍。
+拿它跑「连接 / 断开 / 配网」，结果就是用户每次重启 App 或超过 5 分钟就要再输
+一次密码 —— 这是修复前的真实行为，README 里「装一次就好」的说法并不成立。
+
+现在的分工：
+
+- **安装 / 卸载特权组件**：仍然用 `system.privilege.admin`，因为 AEWP 只认它。
+- **日常操作**：用 `install-helper.sh` 写进授权数据库的 `com.tetherkit.control`，
+  规则照抄系统的 `system.preferences`（`class=user`、`group=admin`、
+  `authenticate-user=true`、`shared=true`、`timeout=2147483647`）。第一次认证
+  之后凭据留在 securityd 里，后续新建的 AuthorizationRef 直接复用，App 重启
+  也不会再问。
+
+两条关键实现约束：
+
+- `AuthorizationToken` 释放共享权利的 ref 时**不能**带 `.destroyRights`，
+  否则会把 securityd 里那份共享凭据一起作废（见 `destroysRights`）。
+- 授权数据库里没有这条权利时（旧版组件装的），App 退回
+  `system.privilege.admin`，helper 两种都认 —— 新旧版本任意组合都不会因为
+  「权利名字对不上」而连不上。
 
 ### 4.5 关于 Touch ID：这条路走不通（已验证）
 
@@ -194,9 +211,11 @@ gui/
 SecurityAgent 插件装进 /Library/Security/SecurityAgentPlugins」这条路，
 代价与风险都和这个项目完全不成比例。
 
-可行的替代是**减少弹框频率**，也就是上面的令牌缓存。若还嫌频繁，可以在
-`install-helper.sh` 里用 `security authorizationdb write` 装一条自己的权利，
-把 `timeout` 调长、`shared` 设为 true —— 但那仍然是密码框，只是问得更少。
+可行的替代是**减少弹框频率**。项目采用的做法不是在 App 里硬缓存 5 分钟，
+而是由 `install-helper.sh` 用 `security authorizationdb write` 装一条
+`com.tetherkit.control` 共享权利（`shared=true`、`timeout=2147483647`，照抄
+`system.preferences`）：认证一次之后凭据留在 securityd 里，连接 / 断开不再弹框。
+它仍然是密码框，只是几乎只问第一次（见 4.4 节）。
 
 ### 4.6 XPC 接口修订号
 
@@ -286,8 +305,10 @@ helper 缺失或版本不匹配时，界面给一个「安装 / 更新特权组�
   二进制、dylib、plist 和安装 / 卸载脚本，`build-gui.sh` 组装。装的时候整目录
   拷走，安装源天然跟着 .app 走。旧的 `dist/helper/` 布局已废除。
 - **提权走 `AuthorizationExecuteWithPrivileges`（AEWP）**：它接的正是
-  AuthorizationRef，所以 App 缓存的授权令牌（4.4 节）直接复用 —— 5 分钟窗口内
-  一次框都不弹；装完接着点「连接」也不再弹。osascript 方案被排除就是因为它
+  AuthorizationRef。安装 / 卸载固定请求 `system.privilege.admin`（AEWP 只认
+  这一条），**不**复用日常操作的 `com.tetherkit.control` 令牌 —— 两者语义不同，
+  混用会把长期有效的共享凭据换成 5 分钟就过期的管理员凭据。装完后第一次连接
+  会单独认证一次 control 权利，之后不再弹框。osascript 方案被排除就是因为它
   自建授权会话，接不上这份缓存。SMJobBless / SMAppService 早已排除（SPIKE 3.3）。
 - **AEWP 已废弃但可用（macOS 26 实测）**：符号可解析，setuid 执行载体
   `/usr/libexec/security_authtrampoline` 仍在。代码用 dlsym 运行时解析而不是
@@ -359,7 +380,7 @@ helper 缺失或版本不匹配时，界面给一个「安装 / 更新特权组�
 |---|---|
 | **静态 IP 的 DNS 未经真机验证** | IPConfiguration 只在 DHCP 模式发布 DNS。静态模式我们往它建立的服务上补一个 DNS 键，能否被 IPMonitor 采纳未经验证。因此 `tk_net_query` 一律**回读**真实生效的解析器，界面显示回读结果 —— 赌错了也只是 DNS 不生效，不会有破坏 |
 | **端到端已在真实设备上跑通（DHCP 路径）** | 2026-07-28 用 Android 手机验证：插上 → App 连接 → feth0 经 DHCP 拿到手机网段地址 → 主机与手机双向 ping 通 → iperf3 打出 RX 325 / TX 235 Mbps。**「能上公网」这一步没能验证** —— 本机有 VPN 占着默认路由，走 tether 的流量被劫走，这是测试环境问题不是 GUI 问题。App 退出后会话仍由 helper 持有（后台运行模式，符合设计） |
-| **授权只能输密码，没有指纹** | 系统 API 的限制，不是缺陷。已验证并记录在第 4.5 节。缓解手段是令牌缓存：5 分钟内只问一次 |
+| **授权只能输密码，没有指纹** | 系统 API 的限制，不是缺陷。已验证并记录在第 4.5 节。缓解手段是共享授权权利 `com.tetherkit.control`：认证一次后长期有效，连接 / 断开不再弹框（见 4.4 节） |
 | **热插拔** | `Context::SupportsHotplug()` 存在但未接入；目前靠界面每 2 秒重新枚举 |
 | **IPv6** | 网卡配置只覆盖 IPv4 |
 | **多会话** | helper 同一时刻只允许一个会话 |
@@ -378,7 +399,8 @@ cmake --build build -j
 # 2. GUI（等价于直接跑 ./gui/Scripts/build-gui.sh）
 cmake --build build --target gui
 
-# 3. 运行。首次会引导安装特权组件：点按钮、输一次管理员密码即可（见 4.9 节）。
+# 3. 运行。首次会引导安装特权组件：点按钮、输一次管理员密码；第一次连接
+#    再授权一次，之后不再弹框（见 4.4 / 4.9 节）。
 #    终端替代：sudo ./gui/Scripts/install-helper.sh
 open dist/TetherKit.app
 ```

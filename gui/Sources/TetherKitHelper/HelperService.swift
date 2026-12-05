@@ -206,9 +206,20 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
 
     /// 复核授权；不通过时回复错误并把第二个参数置为 true，告诉 App
     /// 「这是授权问题，重新弹框再来一次也许就成了」。
+    ///
+    /// ★ 先查共享权利，再退回 system.privilege.admin ★
+    ///   新 App 的日常操作请求 `com.tetherkit.control`（shared 凭据，认证一次
+    ///   长期有效）。但装着的组件可能是升级前的旧版安装脚本装的 —— 那时授权
+    ///   数据库里没有这条权利，App 会退回 `system.privilege.admin`。helper
+    ///   两种都认，新旧组合就不会因为「权利名字对不上」而连不上。
     private func authorize(_ data: Data, reply: @escaping (String?, Bool) -> Void) -> Bool {
+        if (try? AuthorizationVerifier.verify(
+                externalForm: data, right: HelperConstants.controlRightName)) != nil {
+            return true
+        }
         do {
-            try AuthorizationVerifier.verify(externalForm: data)
+            try AuthorizationVerifier.verify(externalForm: data,
+                                             right: HelperConstants.privilegedRightName)
             return true
         } catch {
             reply(error.localizedDescription, true)

@@ -18,14 +18,28 @@ public enum HelperConstants {
     /// LaunchDaemon 配置文件路径。
     public static let launchDaemonPlistPath = "/Library/LaunchDaemons/com.tetherkit.helper.plist"
 
-    /// 特权操作所要求的授权权利。
+    /// 安装 / 卸载特权组件（AEWP）所要求的授权权利。
     ///
-    /// ★ 为什么用系统内置的 system.privilege.admin，而不是自定义权利 ★
-    ///   自定义权利要先用 AuthorizationRightSet 写进策略数据库，而那本身就需要
-    ///   管理员权限 —— 于是就有了「安装授权需要授权」的先有鸡还是先有蛋问题。
-    ///   system.privilege.admin 的规则是 authenticate-admin，弹的正是我们想要的
-    ///   密码 / Touch ID 框，语义也贴切：「这是一次需要管理员身份的操作」。
+    /// AEWP 本身只认 `system.privilege.admin`，所以安装路径必须继续用它。
+    /// 日常特权操作走下面的 `controlRightName`，避免每 5 分钟重新认证一次。
     public static let privilegedRightName = "system.privilege.admin"
+
+    /// 日常特权操作（连接 / 断开 / 配网）所要求的授权权利。
+    ///
+    /// ★ 为什么是自定义权利而不是 system.privilege.admin ★
+    ///   后者的实测参数是 `shared = false`、`timeout = 300`：凭据不跨
+    ///   AuthorizationRef 共享，所以 App 每次新建 ref 都要重新输一次密码，
+    ///   缓存也只能撑 5 分钟。连接 / 断开这种高频操作因此会反复弹框。
+    ///
+    ///   这条自定义权利由 `install-helper.sh` 写入授权数据库，规则照抄系统
+    ///   自己的 `system.preferences`：`shared = true`、`timeout = 2147483647`。
+    ///   于是第一次认证之后，后续新建的 AuthorizationRef 都能直接复用
+    ///   securityd 里那份共享凭据 —— 不再弹框，也不需要把凭据落成文件。
+    ///
+    ///   凭据始终由 securityd 持有，App 只拿到指向它的外部形式；helper 复核
+    ///   时也不会触发交互。这比自建 token 文件更干净：没有生命周期、没有
+    ///   文件权限、没有多用户互相覆盖的问题。
+    public static let controlRightName = "com.tetherkit.control"
 
     /// XPC 接口的修订号。**每次改动 TetherKitHelperProtocol 都要加一。**
     ///

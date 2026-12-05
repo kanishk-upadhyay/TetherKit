@@ -13,7 +13,8 @@ import Security
 ///   权限本身必须另有来源（这里是 launchd 以 root 拉起的 helper）。
 ///
 ///   所以顺序不能反：不是「先弹指纹拿到 root，再去建网卡」，而是「先有常驻的
-///   root helper，每次操作弹指纹拿凭据交给它复核」。
+///   root helper，每次操作把凭据交给它复核（凭据首次使用需要用户认证，
+///   之后由 securityd 复用）」。
 
 /// 一次授权的持有者。
 ///
@@ -39,9 +40,22 @@ public final class AuthorizationToken: @unchecked Sendable {
 
     private let authorization: AuthorizationRef
 
-    init(authorization: AuthorizationRef, externalForm: Data) {
+    /// 释放 AuthorizationRef 时要不要连凭据一起销毁。
+    ///
+    /// ★ 共享权利必须为 false ★
+    ///   `com.tetherkit.control` 是 `shared = true` 的权利：凭据存在 securityd
+    ///   的共享凭据库里，多个 AuthorizationRef（以及 App 下次启动新建的 ref）
+    ///   都能复用它。带 `.destroyRights` 释放会把这**份共享凭据**一并作废，
+    ///   「一次认证、长期有效」就退化成「每次启动重新认证」。
+    ///
+    ///   非共享的 `system.privilege.admin` 保持销毁语义：那张凭据只属于当前
+    ///   ref，用完不该在 securityd 里留一张长期通行证。
+    private let destroysRights: Bool
+
+    init(authorization: AuthorizationRef, externalForm: Data, destroysRights: Bool = true) {
         self.authorization = authorization
         self.externalForm = externalForm
+        self.destroysRights = destroysRights
     }
 
     /// 把底层的 AuthorizationRef 短暂借给需要它本体的 API（目前只有
@@ -54,10 +68,9 @@ public final class AuthorizationToken: @unchecked Sendable {
     }
 
     deinit {
-        // 带 .destroyRights：凭据归 App 所有，用完就销毁，不在进程里留一张
-        // 长期有效的通行证。（helper 那边复核时**不能**带这个标志，
-        // 否则会把这边的授权一起作废 —— 见 AuthorizationVerifier。）
-        AuthorizationFree(authorization, [.destroyRights])
+        // 共享权利（com.tetherkit.control）只释放 ref，**不**销毁凭据 —— 见
+        // destroysRights 的说明。
+        AuthorizationFree(authorization, destroysRights ? [.destroyRights] : [])
     }
 }
 
@@ -82,22 +95,24 @@ public enum AuthorizationBroker {
 
     /// 弹出系统授权框，成功后返回持有这次授权的令牌。
     ///
-    /// ★ 令牌应当被**缓存复用**，而不是每次操作重新取一次 ★
+    /// ★ 两条权利，用途不同 ★
     ///
-    ///   `system.privilege.admin` 这条规则的实测参数是 `shared = false`、
-    ///   `timeout = 300`：
-    ///     * `shared = false` —— 凭据**不跨 AuthorizationRef 共享**。每次
-    ///       `AuthorizationCreate` 建一个新 ref，就必然要用户重新认证一次。
-    ///     * `timeout = 300` —— 但在**同一个 ref** 上，凭据 5 分钟内有效。
+    ///   * `com.tetherkit.control`（日常：连接 / 断开 / 配网）——
+    ///     由安装脚本写入授权数据库，规则照抄系统的 `system.preferences`：
+    ///     `shared = true`、`timeout = 2147483647`。第一次认证之后凭据留在
+    ///     securityd 里，后续新建的 AuthorizationRef 直接复用，**不再弹框**。
+    ///   * `system.privilege.admin`（安装 / 卸载特权组件）—— AEWP 只认它。
+    ///     实测 `shared = false`、`timeout = 300`，所以它的令牌只适合单次
+    ///     安装流程，不能拿来跑日常操作。
     ///
-    ///   所以「连接、配网络、断开」各弹一次框，纯粹是因为我们每次都新建 ref。
-    ///   复用同一个令牌，5 分钟内只需要认证一次。这也是 Apple 自己在
-    ///   EvenBetterAuthorizationSample 里的做法。
+    ///   默认值仍取 `privilegedRightName`，是为了让老调用点（AEWP）保持原样；
+    ///   日常操作由 AppModel 显式传 `controlRightName`。
     ///
-    ///   过期之后 helper 侧的复核会失败，调用方据此丢弃缓存、重新取一次即可。
-    ///
-    /// ⚠️ **调用方必须让令牌活到 XPC 往返结束之后。** 令牌一释放，securityd 里的
-    /// 授权就没了，helper 还原外部形式时会报 `errAuthorizationDenied (-60005)`。
+    /// ★ 令牌必须活到 XPC 往返结束之后 ★
+    ///   外部形式只是指向 securityd 里那份授权的一把钥匙，不是凭据本身。
+    ///   `AuthorizationMakeExternalForm` 产出的 32 字节里没有任何权利信息。
+    ///   所以令牌由调用方持有，并用 `withExtendedLifetime` 保证它活到 XPC
+    ///   往返结束。令牌一释放，helper 还原外部形式就会报 -60005。
     ///
     /// - Parameter prompt: 显示在系统授权框里的一句说明，告诉用户这次授权是干
     ///   什么用的。不传的话框里只有干巴巴的「想要进行更改」。
@@ -107,6 +122,9 @@ public enum AuthorizationBroker {
         right: String = HelperConstants.privilegedRightName,
         prompt: String? = nil
     ) throws -> AuthorizationToken {
+        // 共享权利的凭据归 securityd 所有，释放 ref 时不能销毁它 —— 见
+        // AuthorizationToken.destroysRights。
+        let destroysRights = right != HelperConstants.controlRightName
         var authorization: AuthorizationRef?
         let createStatus = AuthorizationCreate(nil, nil, [], &authorization)
         guard createStatus == errAuthorizationSuccess, let authorization else {
@@ -116,7 +134,7 @@ public enum AuthorizationBroker {
         var handedOff = false
         defer {
             if !handedOff {
-                AuthorizationFree(authorization, [.destroyRights])
+                AuthorizationFree(authorization, destroysRights ? [.destroyRights] : [])
             }
         }
 
@@ -135,7 +153,8 @@ public enum AuthorizationBroker {
 
         handedOff = true
         return AuthorizationToken(authorization: authorization,
-                                  externalForm: withUnsafeBytes(of: &external) { Data($0) })
+                                  externalForm: withUnsafeBytes(of: &external) { Data($0) },
+                                  destroysRights: destroysRights)
     }
 
     /// 请求权利，必要时弹框。

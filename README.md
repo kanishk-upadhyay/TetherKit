@@ -96,7 +96,9 @@ open "$(brew --prefix)/opt/tetherkit/TetherKit.app"
 ```
 
 On first run the app walks you through installing the privileged helper —
-one click, one admin password prompt.
+one admin password prompt. The first connection asks once more for permission
+to control the network; after that TetherKit keeps a long-lived shared
+authorization credential, so Connect / Disconnect no longer prompt.
 
 To upgrade:
 
@@ -265,7 +267,8 @@ simply produces no network interface. That is what TetherKit adds.
 **Do I have to disable SIP, or lower the security policy on Apple Silicon?**
 No. Those are requirements of *kernel extensions*. TetherKit is an ordinary program; the
 kernel never loads any of its code. The privileged part is a small background component that
-needs an admin password once, at install time.
+needs an admin password once, at install time; the first connection authenticates once more,
+and that shared credential is kept in the system authorization database afterwards.
 
 **HoRNDIS shows as "Disabled Software" / has no *Allow* button. Can I fix it?**
 That is macOS refusing to load a third-party kext, not something the kext can fix from its

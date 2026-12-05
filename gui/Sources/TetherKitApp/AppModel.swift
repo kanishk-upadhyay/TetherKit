@@ -193,10 +193,15 @@ final class AppModel {
     /// 主窗口当前是否可见。只影响轮询节奏；程序坞图标策略在视图层处理。
     private var isWindowVisible = true
 
-    /// 缓存的授权令牌。为 nil 表示下次特权操作需要弹框。
+    /// 缓存的日常授权令牌（`com.tetherkit.control`）。为 nil 表示下次特权
+    /// 操作需要认证一次。
     ///
     /// 不自己记过期时间：系统的 timeout 由授权数据库控制（可能被管理员改），
     /// 我们自己算一份只会和系统不一致。以 helper 的复核结果为准更可靠。
+    ///
+    /// 安装 / 卸载特权组件用的是另一条权利（`system.privilege.admin`，AEWP
+    /// 只认它），**不**写进这个缓存 —— 否则一次安装会把日常令牌换成 5 分钟
+    /// 就过期的后台管理员凭据。
     private var cachedAuthorization: AuthorizationToken?
 
     /// 系统授权框里显示的说明。
@@ -648,13 +653,13 @@ final class AppModel {
                              failureNotice: L(.uninstallScriptRanButStillAlive))
     }
 
-    /// 安装与卸载共用的执行壳：授权（复用缓存令牌）→ AEWP 执行 → XPC 探测
-    /// 兜底确认。
+    /// 安装与卸载共用的执行壳：授权（system.privilege.admin）→ AEWP 执行 →
+    /// XPC 探测兜底确认。
     ///
-    /// 授权与日常特权操作共用同一条权利（system.privilege.admin），令牌缓存
-    /// 因此天然通用：装完 5 分钟内接着点「连接」不会再弹框。缓存令牌已过期的
-    /// 罕见路径由 AEWP 自己弹系统默认文案的框兜底，不为它专造一次「带自定义
-    /// 文案的重新授权」。
+    /// ★ 为什么这里不复用日常令牌 ★
+    ///   AEWP 只认 `system.privilege.admin`，而日常操作走 `com.tetherkit.control`。
+    ///   两者不能混用：前者 shared=false / timeout=300，只适合一次安装；后者
+    ///   才是「认证一次、长期有效」的那条。这里每次重新取，不污染日常缓存。
     ///
     /// ★ 成败判定 ★
     ///   AEWP 不给退出码（见 HelperInstaller 的说明），所以脚本跑完后用真实的
@@ -677,13 +682,8 @@ final class AppModel {
 
         let output: String
         do {
-            let token: AuthorizationToken
-            if let cached = cachedAuthorization {
-                token = cached
-            } else {
-                token = try AuthorizationBroker.requestAuthorization(prompt: prompt)
-                cachedAuthorization = token
-            }
+            let token = try AuthorizationBroker.requestAuthorization(
+                right: HelperConstants.privilegedRightName, prompt: prompt)
             defer { withExtendedLifetime(token) {} }
             output = try await HelperInstaller.run(action, with: token)
         } catch AuthorizationBroker.Failure.userCancelled {
@@ -783,17 +783,16 @@ final class AppModel {
 
     /// 带着授权凭据执行一次特权操作，必要时才弹系统授权框。
     ///
-    /// ★ 为什么缓存令牌 ★
-    ///   `system.privilege.admin` 的实测参数是 `shared = false`、`timeout = 300`。
-    ///   `shared = false` 意味着凭据**不跨 AuthorizationRef 共享** —— 每次操作
-    ///   新建一个 ref，就必然要用户重新认证一次，于是「连接、配网络、断开」
-    ///   会连弹三次框。而 `timeout = 300` 意味着同一个 ref 上的凭据 5 分钟内
-    ///   一直有效。
+    /// ★ 日常操作用 `com.tetherkit.control`，不是 system.privilege.admin ★
+    ///   后者的实测参数是 `shared = false`、`timeout = 300`：凭据不跨
+    ///   AuthorizationRef 共享，App 每次重启或缓存过期后都要重新输密码。
+    ///   `com.tetherkit.control` 由安装脚本写成 `shared = true`、
+    ///   `timeout = 2147483647`（照抄系统的 system.preferences），第一次认证
+    ///   之后凭据留在 securityd 里，后续新建 ref 直接复用 —— 不再弹框。
     ///
-    ///   所以缓存令牌复用：第一次操作弹一次框，之后 5 分钟内都不用再弹。
-    ///   过期后 helper 的复核会失败并明确告知「这是授权问题」，我们据此丢弃
-    ///   缓存、重新弹一次框、把这次操作重试一遍 —— 用户看到的仍然是「操作前
-    ///   弹了一次框」，而不是一个莫名其妙的失败。
+    ///   授权数据库里还没有这条权利（旧版组件装的）时，退回
+    ///   `system.privilege.admin`：行为与修复前一致，能正常连接，只是仍会
+    ///   周期性重新认证，直到用户更新一次特权组件。
     ///
     /// ★ 为什么不能自己接住凭据再用 ★
     ///   外部形式只是指向 securityd 里那份授权的一把钥匙，不是凭据本身。
@@ -825,17 +824,53 @@ final class AppModel {
 
         // 第二趟：弹框取新凭据，然后执行（或重试）。
         do {
-            let token = try AuthorizationBroker.requestAuthorization(
-                prompt: Self.authorizationPrompt)
+            let token = try requestDailyAuthorization()
             defer { withExtendedLifetime(token) {} }
             cachedAuthorization = token
             try await body(token.externalForm)
             return true
         } catch AuthorizationBroker.Failure.userCancelled {
             return false
+        } catch let failure as HelperClient.Failure where failure.isAuthorizationProblem {
+            // 共享权利存在、装着的组件却只认 system.privilege.admin（例如手工
+            // 写过授权规则但没更新 helper）。丢掉令牌，退回旧权利再试一次。
+            cachedAuthorization = nil
+            do {
+                let fallback = try AuthorizationBroker.requestAuthorization(
+                    right: HelperConstants.privilegedRightName,
+                    prompt: Self.authorizationPrompt)
+                defer { withExtendedLifetime(fallback) {} }
+                cachedAuthorization = fallback
+                try await body(fallback.externalForm)
+                return true
+            } catch AuthorizationBroker.Failure.userCancelled {
+                return false
+            } catch {
+                alertMessage = error.localizedDescription
+                return false
+            }
         } catch {
             alertMessage = error.localizedDescription
             return false
+        }
+    }
+
+    /// 取日常操作的授权令牌：优先共享的 `com.tetherkit.control`，权利尚未写入
+    /// 授权数据库时退回 `system.privilege.admin`。
+    ///
+    /// 用户取消（`errAuthorizationCanceled`）必须原样抛出，不能当成「权利缺失」
+    /// 再弹一次框 —— 那会变成取消一次又立刻被问一次。
+    private func requestDailyAuthorization() throws -> AuthorizationToken {
+        do {
+            return try AuthorizationBroker.requestAuthorization(
+                right: HelperConstants.controlRightName,
+                prompt: Self.authorizationPrompt)
+        } catch AuthorizationBroker.Failure.userCancelled {
+            throw AuthorizationBroker.Failure.userCancelled
+        } catch {
+            return try AuthorizationBroker.requestAuthorization(
+                right: HelperConstants.privilegedRightName,
+                prompt: Self.authorizationPrompt)
         }
     }
 }

@@ -38,4 +38,11 @@ if [[ -f "${STATE_FILE}" ]]; then
   rm -f "${STATE_FILE}"
 fi
 
+# 删掉安装时写入的共享授权规则。不删的话会一直留在 auth.db 里，
+# 下次重装时又是一条可能已经过时的规则。
+if /usr/bin/security authorizationdb read com.tetherkit.control >/dev/null 2>&1; then
+  log "删除授权规则 com.tetherkit.control"
+  /usr/bin/security authorizationdb remove com.tetherkit.control >/dev/null 2>&1 || true
+fi
+
 log "已卸载"
