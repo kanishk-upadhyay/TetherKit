@@ -46,10 +46,16 @@ public enum RunState: Int32, Codable, Sendable {
     case running = 2
     case stopping = 3
     case stopped = 4
-    case failed = 5
+    /// USB 设备断开，正在自动重连（feth 网卡和路由保留）。
+    ///
+    /// 注意：failed 保持 5，与旧版本兼容；reconnecting 只加新值 6，
+    /// 这样旧 helper 报 failure=5 时新 App 仍能正确解码为 .failed，
+    /// 而不是误按 .reconnecting 卡住界面。
+    case failed = 5   ///< 启动失败或运行中遇到不可恢复错误，原因见 status.fatal。
+    case reconnecting = 6
 
     /// 是否处于「正在忙」的过渡态 —— 界面据此禁用按钮并显示进度。
-    public var isTransitional: Bool { self == .starting || self == .stopping }
+    public var isTransitional: Bool { self == .starting || self == .stopping || self == .reconnecting }
 }
 
 /// RNDIS 主机侧状态。原始值与 C 的 tk_rndis_state_t 对齐。

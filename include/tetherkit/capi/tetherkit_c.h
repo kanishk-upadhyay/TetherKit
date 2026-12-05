@@ -269,7 +269,13 @@ typedef enum tk_run_state {
   TK_RUN_RUNNING = 2,  ///< 数据路径已跑起来。
   TK_RUN_STOPPING = 3,
   TK_RUN_STOPPED = 4,
-  TK_RUN_FAILED = 5, ///< 启动失败或运行中遇到不可恢复错误，原因见 status.fatal。
+  /// USB 设备断开，正在自动重连（feth 网卡和路由保留）。
+  ///
+  /// 注意：TK_RUN_FAILED 保持 5，与旧版本兼容；重连态只加新值 6，
+  /// 这样旧 helper 报 failure=5 时新 App 仍能正确解码为 .failed，
+  /// 而不是误按 .reconnecting 卡住界面。
+  TK_RUN_FAILED = 5,   ///< 启动失败或运行中遇到不可恢复错误，原因见 status.fatal。
+  TK_RUN_RECONNECTING = 6,
 } tk_run_state_t;
 
 /// 会话配置。用 `tk_session_config_init` 填好默认值后再改需要改的字段 ——

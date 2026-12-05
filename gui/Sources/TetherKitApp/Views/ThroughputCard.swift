@@ -104,7 +104,9 @@ struct ThroughputCard: View {
                 .fill(.quaternary.opacity(0.35))
                 .frame(height: 120)
                 .overlay(
-                    Text(L(model.status.runState == .running ? .throughputCollecting : .throughputPlaceholder))
+                    Text(L(model.status.runState == .running ? .throughputCollecting
+                        : model.status.runState == .reconnecting ? .throughputReconnecting
+                        : .throughputPlaceholder))
                         .font(.callout)
                         .foregroundStyle(.secondary))
         }

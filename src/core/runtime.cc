@@ -23,6 +23,8 @@ std::string_view RunStateName(RunState state) noexcept {
       return Text(Msg::kCoreRunStateRunning);
     case RunState::kStopping:
       return Text(Msg::kCoreRunStateStopping);
+    case RunState::kReconnecting:
+      return Text(Msg::kCoreDeviceLost);
     case RunState::kStopped:
       return Text(Msg::kCoreRunStateStopped);
     case RunState::kFailed:
@@ -150,12 +152,16 @@ Status Runtime::RunStartSequence() {
   TETHERKIT_ASSIGN_OR_RETURN(device_, usb::Device::Open(*usb_context_, candidates.front()));
   RefreshSnapshot();
 
+  return StartDataPath(*device_, /*create_feth=*/true);
+}
+
+[[nodiscard]] Status Runtime::StartDataPath(usb::Device& device, bool create_feth) {
   // ---- 第 3 步：RNDIS 控制通道与状态机 ----
   //
   // 控制通道用同步 libusb API，因此必须跑在**非事件线程**上 —— 本函数就在
   // Runtime 自己的控制线程上，满足要求。
   control_channel_ =
-      std::make_unique<usb::UsbControlChannel>(*device_, config_.rndis.control_timeout_millis);
+      std::make_unique<usb::UsbControlChannel>(device, config_.rndis.control_timeout_millis);
 
   // 中断通知必须走异步传输，否则控制线程会永久卡死 —— 详见
   // include/tetherkit/usb/device.h 里 UsbControlChannel 的说明。
@@ -173,11 +179,11 @@ Status Runtime::RunStartSequence() {
   const rndis::NegotiatedParameters& parameters = state_machine_->Parameters();
   const rndis::DeviceInfo& info = state_machine_->Info();
 
-  // ---- 第 4 步：创建 feth 网卡对 ----
+  // ---- 第 4 步：创建 feth 网卡对（仅首次启动；重连时保留） ----
   //
   // 必须在协商之后：系统侧 MAC 要设成设备汇报的地址，MTU 要用协商结果，
   // 而 MAC 又必须在接口 IFF_UP 之前设好。
-  {
+  if (create_feth) {
     const net::MacAddress* system_mac = nullptr;
     net::MacAddress adopted{};
     if (config_.adopt_device_mac && info.has_permanent_address) {
@@ -187,8 +193,8 @@ Status Runtime::RunStartSequence() {
     TETHERKIT_ASSIGN_OR_RETURN(auto pair, net::FethPair::Create(parameters.mtu, system_mac));
     feth_pair_ = std::make_unique<net::FethPair>(std::move(pair));
   }
-  // 网卡一建好就刷进快照：后面任何一步失败时，GUI 也该能看到网卡名，
-  // 否则用户连「刚才建了哪张卡」都不知道。
+
+  // 网卡一建好就刷进快照：后面任何一步失败时，GUI 也该能看到网卡名。
   RefreshSnapshot();
 
   // ---- 第 5 步：在**驱动侧**接口上打开 BPF ----
@@ -200,8 +206,8 @@ Status Runtime::RunStartSequence() {
     // 单帧上限 = MTU + 以太头。注意内核 bpfwrite 的硬上限是 MTU + 18，
     // 所以这里绝不能超过它。
     bpf_config.max_frame_bytes = parameters.mtu + rndis::kEthernetHeaderBytes;
-    TETHERKIT_ASSIGN_OR_RETURN(bpf_link_,
-                               net::BpfLink::Open(feth_pair_->DriverSide().Name(), bpf_config));
+    TETHERKIT_ASSIGN_OR_RETURN(
+        bpf_link_, net::BpfLink::Open(feth_pair_->DriverSide().Name(), bpf_config));
   }
 
   // ---- 第 6 步：创建 USB 数据通道 ----
@@ -224,7 +230,9 @@ Status Runtime::RunStartSequence() {
   }
 
   RefreshSnapshot();
-  PrintNextSteps();
+  if (create_feth) {
+    PrintNextSteps();
+  }
   return Ok();
 }
 
@@ -240,8 +248,22 @@ void Runtime::RunControlLoop() {
          !fatal_error_.load(std::memory_order_acquire)) {
     // ---- 检查数据通道是否已报告设备断开 ----
     if (bridge_ != nullptr && bridge_->DeviceGone()) {
-      RecordFatal(Error::FromLibUsb(LIBUSB_ERROR_NO_DEVICE, Tr(Msg::kUsbBulkInDeviceGone)));
-      break;
+      HandleDeviceLost();
+      // HandleDeviceLost 要么把状态迁回 kRunning（重连成功），要么记了致命错误
+      // 并转 kFailed（重连用尽）。
+      //   - 重连成功：继续本轮循环，新的 bridge_ / state_machine_ 正常工作；
+      //   - 重连失败：fatal_error_ 已置位，下一次循环条件检查会退出，然后
+      //     RunControlThread 走 Teardown()、SetRunState(kFailed)。
+      if (fatal_error_.load(std::memory_order_acquire)) {
+        break;
+      }
+      // 重连成功后桥接层是新对象，计数器清零；把统计基线重设到当前，
+      // 否则第一条统计行会是一个巨大的无意义增量（旧会话的总数与新对象的
+      // 清零相减，无符号减法会绕回到接近 2^64）。
+      previous = bridge_->Snapshot();
+      last_stats_nanos = MonotonicNanos();
+      consecutive_idle_reports = 0;
+      continue;
     }
 
     // ---- 状态机的周期性工作：保活 + 排空设备推送的消息 ----
@@ -307,6 +329,125 @@ void Runtime::RunControlLoop() {
   if (fatal_error_.load(std::memory_order_acquire)) {
     TETHERKIT_ERROR_TR(Msg::kCoreExitingOnFatal);
   }
+}
+
+/// USB 设备断开时的自动重连入口。
+///
+/// 只在控制线程上被调用（来自 RunControlLoop 的 DeviceGone 分支）。
+/// 策略是「保留 feth 网卡与路由，只重连 USB + RNDIS」：
+///   - 停止数据路径、释放 USB 相关组件（device_、control_channel_、
+///     state_machine_、data_channel_、bpf_link_、bridge_）；
+///   - 保留 feth_pair_ —— feth0/feth1 接口、IP 地址、默认路由全部不变；
+///   - 等待设备重新出现在总线上，带退避重试；
+///   - 重新枚举、打开、RNDIS 握手、重建数据通道与桥接，附加到已有的 feth 上；
+///   - 成功则状态回 kRunning，流量立即恢复；耗尽则记致命错误、转 kFailed。
+void Runtime::HandleDeviceLost() {
+  SetRunState(RunState::kReconnecting);
+  TETHERKIT_WARN_TR(Msg::kCoreDeviceLost);
+
+  constexpr std::uint32_t kMaxAttempts = 60;   // 约 2 分钟（2 s × 60）
+  constexpr std::uint32_t kBackoffMillis = 2000;
+
+  // 停止数据路径，但保留 feth 网卡与 BPF —— 不拆 feth、不删路由。
+  StopDataPathKeepFeth();
+
+  for (std::uint32_t attempt = 1; attempt <= kMaxAttempts; ++attempt) {
+    if (stop_requested_.load(std::memory_order_acquire) ||
+        fatal_error_.load(std::memory_order_acquire)) {
+      break;
+    }
+
+    TETHERKIT_INFO_TR(Msg::kCoreReconnectAttempt, attempt, kMaxAttempts);
+
+    if (TryReattach()) {
+      SetRunState(RunState::kRunning);
+      TETHERKIT_INFO_TR(Msg::kCoreReconnected);
+      return;
+    }
+
+    // 用条件变量等待，而不是 sleep_for：Stop() 能立刻把我们叫醒，
+    // 用户按「断开」时不用等满 2 s 才退出重连循环。
+    {
+      std::unique_lock<std::mutex> lock(stop_mutex_);
+      stop_condition_.wait_for(lock, std::chrono::milliseconds(kBackoffMillis),
+                               [this] { return stop_requested_.load(std::memory_order_acquire); });
+    }
+  }
+
+  // 用户主动断开时不把「重连被打断」当成致命错误：会话该是 kStopped，
+  // 而不是 kFailed。只有设备真没回来且用户也没干预，才记 fatal。
+  if (!stop_requested_.load(std::memory_order_acquire) &&
+      !fatal_error_.load(std::memory_order_acquire)) {
+    RecordFatal(Error::Generic(Tr(Msg::kCoreReconnectExhausted, kMaxAttempts)));
+  }
+}
+
+/// 停止数据路径，但保留 feth_pair_（feth0/feth1 接口、IP、路由都不动）。
+///
+/// bpf_link_ 也被重建：Bridge::Stop() 会对 link_ 调 Interrupt()，置位后
+/// ReadFrames() 永远返回空批次，同一个 BpfLink 对象无法恢复。因此重连时
+/// 一并关闭旧 BPF 描述符，重连时在 feth1 上重新打开一个新的。
+void Runtime::StopDataPathKeepFeth() {
+  if (bridge_ != nullptr) {
+    bridge_->Stop();
+    bridge_.reset();
+  }
+  data_channel_.reset();
+  bpf_link_.reset();
+  if (state_machine_ != nullptr) {
+    // 设备已经断开，发 HALT 很可能失败，忽略错误。
+    static_cast<void>(state_machine_->Stop());
+    state_machine_.reset();
+  }
+  if (control_channel_ != nullptr) {
+    control_channel_->StopNotificationListener();
+    control_channel_.reset();
+  }
+  device_.reset();
+}
+
+/// 尝试重连：重新枚举设备、打开、RNDIS 握手、重建数据路径，附加到已有的 feth 上。
+///
+/// 成功返回 true；设备尚未重现或任何一步失败时返回 false，由调用方负责退避重试。
+/// 失败时会把已打开但未就绪的组件（device_ 等）一并释放，避免留下
+/// 已声明的接口阻塞下一次重试。
+bool Runtime::TryReattach() {
+  // 重新枚举：设备可能重新插枚后总线地址变了，按 VID:PID 匹配。
+  auto candidates = usb::FindRndisDevices(*usb_context_, config_.device_filter);
+  if (!candidates.has_value() || candidates->empty()) {
+    return false;
+  }
+
+  auto device = usb::Device::Open(*usb_context_, candidates->front());
+  if (!device.has_value()) {
+    return false;
+  }
+
+  // 先把旧的 device_ 释放：StartDataPath 失败时可能把新 device_ 留在
+  // device_ 里而 channel/state_machine 半废，下一次重试就会 claim 失败。
+  device_ = std::move(*device);
+  RefreshSnapshot();
+
+  if (const auto status = StartDataPath(*device_, /*create_feth=*/false); !status) {
+    TETHERKIT_WARN("重连数据路径失败：{}", status.error().ToString());
+    StopDataPathKeepFeth();
+    return false;
+  }
+
+  // Android 每次会话都会重随机化 RNDIS MAC（见 AGENTS.md 第 6.4 节）。feth0
+  // 保留不变（不拆网卡、不删路由），但如果设备汇报的 MAC 与 feth0 当前
+  // 设置的不一致，对端的 ARP 表与 DHCP 租约会按旧 MAC 建立，导致重连后
+  // 流量恢复却拿不到新租约。这里只记一条警告，由用户手动「应用网络配置」
+  // 触发 DHCP 续约；自动续约留待 RouteSupervisor（Option B）做。
+  {
+    const rndis::DeviceInfo& info = state_machine_->Info();
+    const auto current_mac = feth_pair_->SystemSide().QueryMacAddress();
+    if (current_mac.has_value() && *current_mac != info.permanent_address) {
+      TETHERKIT_WARN("设备 MAC 已变（{} -> {}），feth0 未随同更新；建议重新应用网络配置以续租 DHCP",
+                     net::FormatMac(*current_mac), net::FormatMac(info.permanent_address));
+    }
+  }
+  return true;
 }
 
 void Runtime::PrintNextSteps() const {

@@ -42,6 +42,7 @@ static_assert(static_cast<int>(RunState::kStarting) == TK_RUN_STARTING);
 static_assert(static_cast<int>(RunState::kRunning) == TK_RUN_RUNNING);
 static_assert(static_cast<int>(RunState::kStopping) == TK_RUN_STOPPING);
 static_assert(static_cast<int>(RunState::kStopped) == TK_RUN_STOPPED);
+static_assert(static_cast<int>(RunState::kReconnecting) == TK_RUN_RECONNECTING);
 static_assert(static_cast<int>(RunState::kFailed) == TK_RUN_FAILED);
 
 static_assert(static_cast<int>(tetherkit::rndis::State::kUninitialized) == TK_RNDIS_UNINITIALIZED);

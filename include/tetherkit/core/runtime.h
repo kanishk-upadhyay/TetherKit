@@ -53,6 +53,12 @@ enum class RunState : std::uint8_t {
   kStopping,  ///< 正在按逆序拆除。
   kStopped,   ///< 已正常停机。
   kFailed,    ///< 启动失败或运行中遇到不可恢复错误，原因见 RuntimeSnapshot::fatal_message。
+  /// USB 设备断开，正在自动重连（feth 网卡和路由保留，不拆除）。
+  ///
+  /// 注意：kFailed 保持 5，与旧版本兼容；重连态只加新值 6，
+  /// 这样旧 helper 报 failure=5 时新 App 仍能正确解码为 .failed，
+  /// 而不是误按 .reconnecting 卡住界面。
+  kReconnecting = 6,
 };
 
 [[nodiscard]] std::string_view RunStateName(RunState state) noexcept;
@@ -236,8 +242,27 @@ class Runtime final : public rndis::StateMachineObserver {
   /// 完整的启动序列（原 Start() 的主体）。只在控制线程上跑。
   [[nodiscard]] Status RunStartSequence();
 
+  /// 启动数据路径（控制通道 → 状态机 → feth → BPF → 数据通道 → 桥接）。
+  /// `create_feth` 为 true 时创建 feth 网卡对（首次启动）；为 false 时保留
+  /// 已有的 feth_pair_（自动重连，不拆网卡、不删路由）。只在控制线程上跑。
+  [[nodiscard]] Status StartDataPath(usb::Device& device, bool create_feth);
+
   /// 保活 + 统计 + 停机检查的循环。只在控制线程上跑。
   void RunControlLoop();
+
+  /// USB 设备断开时尝试自动重连：保留 feth 网卡和路由，等待设备重新出现，
+  /// 重新做 RNDIS 握手并重新附加到已有的 feth 上。耗尽后转 kFailed。
+  /// 只在控制线程上跑。
+  void HandleDeviceLost();
+
+  /// 停止数据路径但保留 feth_pair_（feth0/feth1 接口、IP、路由都不动）。
+  /// bpf_link_ 也被重建，因为 Bridge::Stop() 的 Interrupt() 会让旧的
+  /// BpfLink 永远返回空批次。只在控制线程上跑。
+  void StopDataPathKeepFeth();
+
+  /// 尝试重连：重新枚举、打开设备、RNDIS 握手、重建数据通道与桥接，
+  /// 附加到已有的 feth 上。**不销毁 feth_pair_**。成功返回 true。
+  bool TryReattach();
 
   /// 按启动顺序的严格逆序拆除。只在控制线程上跑。
   void Teardown();

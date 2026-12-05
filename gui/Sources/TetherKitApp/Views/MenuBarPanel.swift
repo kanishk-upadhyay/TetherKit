@@ -43,6 +43,15 @@ struct MenuBarPanel: View {
             switch status.runState {
             case .running:
                 runningDetails
+            case .reconnecting:
+                HStack(alignment: .top, spacing: Design.Spacing.small) {
+                    ProgressView().controlSize(.mini)
+                    Text(L(.statusReconnecting))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                }
             case .failed:
                 HStack(alignment: .top, spacing: Design.Spacing.small) {
                     Text(Design.friendlyErrorMessage(status.fatalMessage))
@@ -118,13 +127,14 @@ struct MenuBarPanel: View {
 
     private var actions: some View {
         let isRunning = status.runState == .running
-        let isTransitional = status.runState.isTransitional
+        let isReconnecting = status.runState == .reconnecting
+        let shouldStop = isRunning || isReconnecting
 
         return VStack(alignment: .leading, spacing: Design.Spacing.small) {
             HStack(spacing: Design.Spacing.small) {
                 Button {
                     Task {
-                        if isRunning {
+                        if shouldStop {
                             await model.stopSession()
                         } else {
                             await model.startSession()
@@ -132,18 +142,19 @@ struct MenuBarPanel: View {
                     }
                 } label: {
                     HStack(spacing: Design.Spacing.tight) {
-                        if isTransitional || model.isBusy {
+                        if model.isBusy || isReconnecting {
                             ProgressView().controlSize(.small)
                         } else {
-                            Image(systemName: isRunning ? "stop.fill" : "play.fill")
+                            Image(systemName: shouldStop ? "stop.fill" : "play.fill")
                         }
-                        Text(L(isRunning ? .disconnect : .connect))
+                        Text(L(shouldStop ? (isReconnecting ? .cancelReconnect : .disconnect) : .connect))
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(isRunning ? .red : .accentColor)
-                .disabled(model.isBusy || isTransitional || (!isRunning && model.devices.isEmpty))
+                // 重连期间允许点「取消重连」把会话拉回待机；只在 isBusy 时锁死。
+                .disabled(model.isBusy || (!isRunning && model.devices.isEmpty && !isReconnecting))
 
                 Button {
                     dismiss()

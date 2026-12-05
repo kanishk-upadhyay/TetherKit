@@ -49,7 +49,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
             if sessionStarting { return true }
             guard let session else { return false }
             switch session.status().runState {
-            case .starting, .running, .stopping: return true
+            case .starting, .running, .stopping, .reconnecting: return true
             case .idle, .stopped, .failed: return false
             }
         }

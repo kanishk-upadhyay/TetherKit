@@ -48,7 +48,7 @@ enum Design {
     static func accent(for state: RunState) -> Color {
         switch state {
         case .idle, .stopped: return .secondary
-        case .starting, .stopping: return .orange
+        case .starting, .stopping, .reconnecting: return .orange
         case .running: return .green
         case .failed: return .red
         }
@@ -58,6 +58,7 @@ enum Design {
         switch status.runState {
         case .idle: return L(.statusDisconnected)
         case .starting: return L(.statusConnecting)
+        case .reconnecting: return L(.statusReconnecting)
         case .running: return L(status.linkUp ? .statusConnected : .statusReadyLinkDown)
         case .stopping: return L(.statusDisconnecting)
         case .stopped: return L(.statusStopped)
@@ -69,7 +70,7 @@ enum Design {
     static func statusSymbol(for status: SessionStatus) -> String {
         switch status.runState {
         case .idle, .stopped: return "bolt.horizontal"
-        case .starting, .stopping: return "arrow.triangle.2.circlepath"
+        case .starting, .stopping, .reconnecting: return "arrow.triangle.2.circlepath"
         case .running: return status.linkUp ? "bolt.horizontal.fill" : "bolt.horizontal"
         case .failed: return "exclamationmark.triangle.fill"
         }

@@ -604,6 +604,14 @@ TETHERKIT_MESSAGE(kCoreMultipleDevices, "找到 {} 个 RNDIS 设备，使用第�
                   "found {} RNDIS devices; using the first one (use VID/PID to pick another)")
 TETHERKIT_MESSAGE(kCoreExitingOnFatal, "因不可恢复的错误退出",
                   "exiting because of an unrecoverable error")
+TETHERKIT_MESSAGE(kCoreDeviceLost, "USB 设备已断开，正在尝试自动重连……",
+                  "USB device disconnected; attempting automatic reconnect…")
+TETHERKIT_MESSAGE(kCoreReconnectAttempt, "重连尝试 {}/{}（等待设备重新出现）",
+                  "reconnect attempt {}/{} (waiting for device to reappear)")
+TETHERKIT_MESSAGE(kCoreReconnected, "设备已重新连接，数据路径恢复",
+                  "device reconnected; data path restored")
+TETHERKIT_MESSAGE(kCoreReconnectExhausted, "重连已用尽 {} 次尝试，设备仍未恢复",
+                  "reconnect exhausted after {} attempts; device not recovered")
 TETHERKIT_MESSAGE(kCoreInterfaceReady, "==== 网卡已就绪：{} ====", "==== interface ready: {} ====")
 TETHERKIT_MESSAGE(kCoreNextStepsAssignIp, "接下来给它配一个 IP（RNDIS 设备通常自带 DHCP 服务器）：",
                   "Next, give it an IP address (RNDIS devices usually run their own DHCP server):")

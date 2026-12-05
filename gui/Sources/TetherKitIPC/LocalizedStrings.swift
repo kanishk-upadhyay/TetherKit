@@ -30,6 +30,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case apply
     case connect
     case disconnect
+    case cancelReconnect
     case uninstall
     case ipAddress
     case netmask
@@ -122,6 +123,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
 
     case statusDisconnected
     case statusConnecting
+    case statusReconnecting
     case statusConnected
     case statusReadyLinkDown
     case statusDisconnecting
@@ -276,6 +278,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case chartDirection
     case throughputCollecting
     case throughputPlaceholder
+    case throughputReconnecting
     case totalDownstream
     case totalUpstream
     case downstreamFrames
@@ -303,6 +306,7 @@ extension L10nKey {
         case .apply: return ("应用", "Apply")
         case .connect: return ("连接", "Connect")
         case .disconnect: return ("断开", "Disconnect")
+        case .cancelReconnect: return ("取消重连", "Cancel reconnect")
         case .uninstall: return ("卸载", "Uninstall")
         case .ipAddress: return ("IP 地址", "IP address")
         case .netmask: return ("子网掩码", "Subnet mask")
@@ -438,6 +442,7 @@ extension L10nKey {
 
         case .statusDisconnected: return ("未连接", "Not connected")
         case .statusConnecting: return ("正在连接", "Connecting")
+        case .statusReconnecting: return ("正在重连", "Reconnecting")
         case .statusConnected: return ("已连接", "Connected")
         case .statusReadyLinkDown: return ("已就绪（链路未连通）", "Ready (link down)")
         case .statusDisconnecting: return ("正在断开", "Disconnecting")
@@ -730,6 +735,8 @@ extension L10nKey {
         case .throughputCollecting: return ("正在采集…", "Collecting…")
         case .throughputPlaceholder:
             return ("连接后显示实时吞吐", "Live throughput appears once you connect")
+        case .throughputReconnecting:
+            return ("正在重连，吞吐稍后恢复", "Throughput resumes after reconnect")
         case .totalDownstream: return ("累计下行", "Total down")
         case .totalUpstream: return ("累计上行", "Total up")
         case .downstreamFrames: return ("下行帧数", "Down frames")

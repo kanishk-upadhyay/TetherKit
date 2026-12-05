@@ -246,6 +246,8 @@ Swift 的 C++ 互操作吞不下，所以 C ABI 这一层不可省。
 | 31 | `chore(release): v0.1.4 —— 中英双语` | ✅ | README 英文版转正为默认（HoRNDIS 搜索意图 SEO）；**升级后用户必须在 App 内更新一次特权组件**（协议号变了） |
 | 32 | `feat(gui): 特权组件与 App 版本不一致时给出更新入口` | ✅ | 比的是**库**版本而不是 Info.plist（`swift run` 没有 bundle）；只取版本号，构建配置不同不算不一致；协议号没变的版本以前完全没有提示 |
 | 33 | `chore(release): v0.1.5 —— 组件版本对不上时可一键更新` | ✅ | 协议号仍是 3，旧组件照常能用；升级后管理行会提示更新，不更新也不会坏 |
+| 34 | `fix(gui): 连接 / 断开不再反复要密码（v0.1.6）` | ✅ | 日常操作改走安装脚本写入的共享权利 `com.tetherkit.control`（`shared=true`、`timeout=2147483647`，照抄 `system.preferences`）；安装 / 卸载仍用 `system.privilege.admin`；旧组件缺这条权利时 App 自动回退，helper 两种都认。协议号不变；版本号 0.1.5 → 0.1.6 让已装组件点亮「更新特权组件」，装一次即可写入授权规则 |
+| 35 | `fix(core): USB 断开后自动重连，feth 和路由保留（v0.1.6）` | ✅ | 新增 `kReconnecting` RunState（C++ 和 C ABI 同步）；`DeviceGone()` 不再直接 `RecordFatal`，而是进入 `HandleDeviceLost()`：停止数据路径但保留 `feth_pair_`（feth0/feth1、IP、路由不动），重建 `bpf_link_`（旧的被 `Interrupt()` 置位后永远返回空批次），按 VID:PID 重新枚举设备、RNDIS 握手、重建数据通道与桥接，成功后回 `kRunning`，耗尽后转 `kFailed`。GUI 把 `.reconnecting` 当成过渡态（按钮禁用、橙色提示、快速轮询，且允许点「取消重连」把会话拉回待机）。C++ 侧 `RunControlLoop` 在 `continue` 后跳过本轮统计，下一周期恢复正常 | **补丁**：`TK_RUN_FAILED` 保持 5（与旧版本兼容），`TK_RUN_RECONNECTING` 取新值 6，避免新 App 把旧 helper 的 failure=5 误解为重连态卡住界面；`TryReattach()` 失败时会释放已打开的 device_/channel，避免后续重试 claim 失败；`HandleDeviceLost()` 里 `stop_requested_` 时不记 fatal（断开时不把重连被打断当成失败）；统计基线在重连成功后重置，避免首条速率行无意义突增；重连等待改用条件变量，Disconnect 能立即唤醒而非等满 2 s |
 
 ### 当前状态
 
@@ -580,6 +582,36 @@ TX 就从 4.8 回到了 87 Mbps。
    同一类问题还有一个变种：**`static let` 存的文案只求值一次**，切语言后
    永远不更新。凡是存文案的静态成员一律改成计算属性（`AppModel` 的三条授权
    提示、`NetworkCard.dnsHint` 都踩过）。
+
+19. **共享授权权利（`shared=true`）的凭据不能带 `.destroyRights` 释放。**
+   `system.privilege.admin` 是 `shared=false` / `timeout=300`：
+   `AuthorizationCreate` 每次新建 ref 就必然重新认证，同一 ref 上的凭据也只有
+   5 分钟。拿它跑「连接 / 断开 / 配网」，用户每 5 分钟就要再输一次密码 ——
+   README 曾经写的「安装时输一次就好」是错的。
+
+   修复不是自己造 token 文件，而是照抄系统的 `system.preferences`，由
+   `install-helper.sh` 用 `security authorizationdb write` 写一条
+   `com.tetherkit.control`：`class=user`、`group=admin`、
+   `authenticate-user=true`、`shared=true`、`timeout=2147483647`。第一次认证
+   后凭据存在 securityd 的共享凭据库里，**新建 AuthorizationRef 也能复用** ——
+   这正是系统设置各面板（各自是独立进程）解锁一次就互通的原因。
+
+   两个必须记住的点：
+   - `AuthorizationToken` 释放共享权利时**不能**带 `.destroyRights`，否则会把
+     securityd 里那份共享凭据一起作废，退化成「每次启动重新认证」。
+   - 授权数据库里可能没有这条权利（旧版安装脚本装的）。App 必须能回退到
+     `system.privilege.admin`，helper 必须两种权利都认 —— 否则新旧组件混装时
+     会表现成「连接直接失败」，而不是「仍然多问几次密码」。回退时也要注意：
+     用户**取消**（`errAuthorizationCanceled`）不能触发回退，否则取消一次会
+     立刻再被问一次。
+
+20. **自动重连时必须重建 `bpf_link_`，不能复用旧对象。** `Bridge::Stop()` 会对
+    `LinkBackend` 调用 `Interrupt()`，它把 `BpfLink::interrupted_` 置为 true。
+    一旦置位，`ReadFrames()` 永远返回空批次，没有任何公开方法能重置这个
+    标志。所以重连时 `StopDataPathKeepFeth()` 要把 `bpf_link_` 一并 `reset()`，
+    `StartDataPath(create_feth=false)` 里在已有的 `feth1` 上重新 `BpfLink::Open()`
+    一个新描述符（`interrupted_` 天然为 false）。`feth_pair_` 自己保留不变：
+    feth0/feth1 接口、IP 地址、默认路由都不动，重连成功后流量立即恢复。
 
 ---
 

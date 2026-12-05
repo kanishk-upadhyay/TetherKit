@@ -94,7 +94,8 @@ struct StatusHeroCard: View {
 
     @ViewBuilder
     private var addressLine: some View {
-        if model.status.runState == .running || model.status.runState == .starting {
+        if model.status.runState == .running || model.status.runState == .starting
+            || model.status.runState == .reconnecting {
             HStack(spacing: Design.Spacing.large) {
                 inlineMetric(L(.interfaceLabel), model.status.systemInterface.isEmpty
                     ? L(.interfaceCreating) : model.status.systemInterface)
@@ -121,11 +122,13 @@ struct StatusHeroCard: View {
     @ViewBuilder
     private var actionButton: some View {
         let isRunning = model.status.runState == .running
-        let isTransitional = model.status.runState.isTransitional
+        let isReconnecting = model.status.runState == .reconnecting
+        let shouldStop = isRunning || isReconnecting
+        let isBusy = model.isBusy
 
         Button {
             Task {
-                if isRunning {
+                if shouldStop {
                     await model.stopSession()
                 } else {
                     await model.startSession()
@@ -133,21 +136,21 @@ struct StatusHeroCard: View {
             }
         } label: {
             HStack(spacing: Design.Spacing.tight) {
-                if isTransitional || model.isBusy {
+                if isBusy || isReconnecting {
                     ProgressView().controlSize(.small)
                 } else {
-                    Image(systemName: isRunning ? "stop.fill" : "play.fill")
+                    Image(systemName: shouldStop ? "stop.fill" : "play.fill")
                 }
-                Text(L(isRunning ? .disconnect : .connect))
+                Text(L(shouldStop ? (isReconnecting ? .cancelReconnect : .disconnect) : .connect))
             }
             .frame(minWidth: 76)
         }
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
         .tint(isRunning ? .red : .accentColor)
-        // 没有设备时不让点「连接」—— 点了必然失败，不如直接说明白。
-        .disabled(model.isBusy || isTransitional || (!isRunning && model.devices.isEmpty))
-        .help(model.devices.isEmpty && !isRunning ? L(.connectDisabledHint) : "")
+        // 重连期间允许点「取消重连」把会话拉回待机；只在 isBusy 时锁死。
+        .disabled(isBusy || (!isRunning && model.devices.isEmpty && !isReconnecting))
+        .help(model.devices.isEmpty && !isRunning && !isReconnecting ? L(.connectDisabledHint) : "")
     }
 }
 

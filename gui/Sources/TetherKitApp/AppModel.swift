@@ -359,7 +359,9 @@ final class AppModel {
         // libusb_open 真的把设备打开一遍 —— 按 500 ms 的状态轮询节奏做这件事，
         // 等于每秒钟去开关用户的设备两次，既浪费又可能干扰它。插拔响应慢 2 秒
         // 完全不影响体感。
-        if status.runState != .running, shouldRefreshDevices() {
+        //
+        // 重连期间也不刷列表：运行时正在内部重新枚举，GUI 再去枚举会和它抢设备。
+        if status.runState != .running, status.runState != .reconnecting, shouldRefreshDevices() {
             if let fresh = try? await client.listDevices() {
                 devices = fresh
                 // 用户选中的设备被拔掉后，选择要跟着失效，否则「启动」会按一个
@@ -414,21 +416,32 @@ final class AppModel {
         // 记录/清除连接时刻，用于显示已连接时长。
         if fresh.runState == .running, sessionStartedAt == nil {
             sessionStartedAt = Date()
-        } else if fresh.runState != .running, fresh.runState != .stopping {
+        } else if fresh.runState != .running, fresh.runState != .stopping,
+                  fresh.runState != .reconnecting {
             sessionStartedAt = nil
         }
 
-        if fresh.runState != .running {
+        if fresh.runState != .running, fresh.runState != .reconnecting {
             autoApplyAttempts = 0
             suppressAutoApplyForCurrentSession = false
         }
 
         guard let previous = previousStatus,
-              fresh.runState == .running,
+              fresh.runState == .running || fresh.runState == .reconnecting,
               fresh.monotonicNanos > previous.monotonicNanos else {
-            if fresh.runState != .running {
+            if fresh.runState != .running, fresh.runState != .reconnecting {
                 throughput = .zero
             }
+            return
+        }
+
+        // 数据路径重建后（重连成功、或会话重新启动）桥接层计数器清零。
+        // 此时旧总数大于新总数，直接相减会无符号绕回到接近 2^64，产生
+        // 一条虚假的天文数字速率样本并污染图表。检测到计数器回退时，
+        // 把当前帧当作新基线：不输出本轮样本，下一轮再按差值计算。
+        if fresh.rxBytes < previous.rxBytes || fresh.txBytes < previous.txBytes {
+            throughput = .zero
+            throughputHistory.removeAll()
             return
         }
 
