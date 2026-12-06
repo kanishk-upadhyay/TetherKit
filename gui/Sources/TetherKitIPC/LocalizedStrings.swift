@@ -85,6 +85,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     // MARK: - helper 服务（HelperService.swift / main.swift / InstallerMode.swift）
 
     case helperSessionAlreadyRunning
+    case helperInvalidNetworkInterface
     case helperSessionStopped
     case helperNetworkApplied
     case helperRequestDecodeFailed
@@ -376,6 +377,9 @@ extension L10nKey {
         // MARK: helper 服务
 
         case .helperSessionAlreadyRunning: return ("会话已经在运行了", "A session is already running")
+        case .helperInvalidNetworkInterface:
+            return ("只能操作当前活动会话的虚拟网卡",
+                    "Network operations are only allowed on the active session interface")
         case .helperSessionStopped: return ("会话已停止", "Session stopped")
         case .helperNetworkApplied:
             return ("已应用网络配置：%@", "Applied the network configuration: %@")

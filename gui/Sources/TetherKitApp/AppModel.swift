@@ -421,7 +421,8 @@ final class AppModel {
             sessionStartedAt = nil
         }
 
-        if fresh.runState != .running, fresh.runState != .reconnecting {
+        if (fresh.runState != .running && fresh.runState != .reconnecting) ||
+            (previousStatus?.runState == .reconnecting && fresh.runState == .running) {
             autoApplyAttempts = 0
             suppressAutoApplyForCurrentSession = false
         }
@@ -880,7 +881,8 @@ final class AppModel {
                 prompt: Self.authorizationPrompt)
         } catch AuthorizationBroker.Failure.userCancelled {
             throw AuthorizationBroker.Failure.userCancelled
-        } catch {
+        } catch AuthorizationBroker.Failure.denied(let status)
+            where status == errAuthorizationDenied || status == errAuthorizationInteractionNotAllowed {
             return try AuthorizationBroker.requestAuthorization(
                 right: HelperConstants.privilegedRightName,
                 prompt: Self.authorizationPrompt)

@@ -149,7 +149,12 @@ Status Runtime::RunStartSequence() {
   if (candidates.size() > 1) {
     TETHERKIT_INFO_TR(Msg::kCoreMultipleDevices, candidates.size());
   }
-  TETHERKIT_ASSIGN_OR_RETURN(device_, usb::Device::Open(*usb_context_, candidates.front()));
+  const auto& chosen = candidates.front();
+  reattach_filter_ = usb::DeviceFilter{
+      .vendor_id = chosen.vendor_id,
+      .product_id = chosen.product_id,
+  };
+  TETHERKIT_ASSIGN_OR_RETURN(device_, usb::Device::Open(*usb_context_, chosen));
   RefreshSnapshot();
 
   return StartDataPath(*device_, /*create_feth=*/true);
@@ -192,6 +197,38 @@ Status Runtime::RunStartSequence() {
     }
     TETHERKIT_ASSIGN_OR_RETURN(auto pair, net::FethPair::Create(parameters.mtu, system_mac));
     feth_pair_ = std::make_unique<net::FethPair>(std::move(pair));
+  } else if (feth_pair_ != nullptr) {
+    // 重连时保留 feth 网卡和路由，但需要把设备新协商的 MTU 与 MAC 同步到已有网卡。
+    if (const auto current_mtu = feth_pair_->SystemSide().QueryMtu();
+        current_mtu.has_value() && *current_mtu != parameters.mtu) {
+      if (const auto status = feth_pair_->SystemSide().SetMtu(parameters.mtu); !status) {
+        TETHERKIT_WARN("重连同步系统侧 MTU（{} -> {}）失败：{}", *current_mtu, parameters.mtu,
+                       status.error().ToString());
+      }
+      if (const auto status = feth_pair_->DriverSide().SetMtu(parameters.mtu); !status) {
+        TETHERKIT_WARN("重连同步驱动侧 MTU（{} -> {}）失败：{}", *current_mtu, parameters.mtu,
+                       status.error().ToString());
+      }
+    }
+
+    if (config_.adopt_device_mac && info.has_permanent_address) {
+      const auto current_mac = feth_pair_->SystemSide().QueryMacAddress();
+      if (current_mac.has_value() && *current_mac != info.permanent_address) {
+        TETHERKIT_WARN("设备 MAC 已变（{} -> {}），正在同步更新 feth 系统侧 MAC",
+                       net::FormatMac(*current_mac).data(),
+                       net::FormatMac(info.permanent_address).data());
+        // SIOCSIFLLADDR 需要在接口 DOWN 时调用；只短暂 down/up 系统侧（BPF 挂在驱动侧）。
+        const auto down_status = feth_pair_->SystemSide().SetUp(false);
+        const auto mac_status =
+            down_status ? feth_pair_->SystemSide().SetMacAddress(info.permanent_address)
+                        : down_status;
+        const auto up_status = feth_pair_->SystemSide().SetUp(true);
+        if (!mac_status || !up_status) {
+          TETHERKIT_WARN("同步 feth 系统侧 MAC 失败：{}；建议重新应用网络配置",
+                         (!mac_status ? mac_status : up_status).error().ToString());
+        }
+      }
+    }
   }
 
   // 网卡一建好就刷进快照：后面任何一步失败时，GUI 也该能看到网卡名。
@@ -227,6 +264,12 @@ Status Runtime::RunStartSequence() {
     bridge_config.max_frame_bytes = parameters.mtu + rndis::kEthernetHeaderBytes;
     bridge_ = std::make_unique<Bridge>(*data_channel_, *bpf_link_, bridge_config);
     TETHERKIT_RETURN_IF_ERROR(bridge_->Start());
+    bool link_up = true;
+    {
+      const std::lock_guard<std::mutex> guard(snapshot_mutex_);
+      link_up = snapshot_.link_up;
+    }
+    bridge_->SetPaused(!link_up);
   }
 
   RefreshSnapshot();
@@ -345,8 +388,19 @@ void Runtime::HandleDeviceLost() {
   SetRunState(RunState::kReconnecting);
   TETHERKIT_WARN_TR(Msg::kCoreDeviceLost);
 
-  constexpr std::uint32_t kMaxAttempts = 60;   // 约 2 分钟（2 s × 60）
-  constexpr std::uint32_t kBackoffMillis = 2000;
+  constexpr std::uint32_t kMaxAttempts = 90;   // 约 5 分钟（阶梯退避）
+  const auto backoff_millis = [](std::uint32_t attempt) -> std::uint32_t {
+    if (attempt <= 5) {
+      return 500;
+    }
+    if (attempt <= 15) {
+      return 1000;
+    }
+    if (attempt <= 45) {
+      return 2000;
+    }
+    return 5000;
+  };
 
   // 停止数据路径，但保留 feth 网卡与 BPF —— 不拆 feth、不删路由。
   StopDataPathKeepFeth();
@@ -366,10 +420,10 @@ void Runtime::HandleDeviceLost() {
     }
 
     // 用条件变量等待，而不是 sleep_for：Stop() 能立刻把我们叫醒，
-    // 用户按「断开」时不用等满 2 s 才退出重连循环。
+    // 用户按「断开」时不用等满退避周期才退出重连循环。
     {
       std::unique_lock<std::mutex> lock(stop_mutex_);
-      stop_condition_.wait_for(lock, std::chrono::milliseconds(kBackoffMillis),
+      stop_condition_.wait_for(lock, std::chrono::milliseconds(backoff_millis(attempt)),
                                [this] { return stop_requested_.load(std::memory_order_acquire); });
     }
   }
@@ -412,8 +466,8 @@ void Runtime::StopDataPathKeepFeth() {
 /// 失败时会把已打开但未就绪的组件（device_ 等）一并释放，避免留下
 /// 已声明的接口阻塞下一次重试。
 bool Runtime::TryReattach() {
-  // 重新枚举：设备可能重新插枚后总线地址变了，按 VID:PID 匹配。
-  auto candidates = usb::FindRndisDevices(*usb_context_, config_.device_filter);
+  // 重新枚举：设备重新枚举后总线地址会变，按首次打开记录的 VID:PID 匹配。
+  auto candidates = usb::FindRndisDevices(*usb_context_, reattach_filter_);
   if (!candidates.has_value() || candidates->empty()) {
     return false;
   }
@@ -432,20 +486,6 @@ bool Runtime::TryReattach() {
     TETHERKIT_WARN("重连数据路径失败：{}", status.error().ToString());
     StopDataPathKeepFeth();
     return false;
-  }
-
-  // Android 每次会话都会重随机化 RNDIS MAC（见 AGENTS.md 第 6.4 节）。feth0
-  // 保留不变（不拆网卡、不删路由），但如果设备汇报的 MAC 与 feth0 当前
-  // 设置的不一致，对端的 ARP 表与 DHCP 租约会按旧 MAC 建立，导致重连后
-  // 流量恢复却拿不到新租约。这里只记一条警告，由用户手动「应用网络配置」
-  // 触发 DHCP 续约；自动续约留待 RouteSupervisor（Option B）做。
-  {
-    const rndis::DeviceInfo& info = state_machine_->Info();
-    const auto current_mac = feth_pair_->SystemSide().QueryMacAddress();
-    if (current_mac.has_value() && *current_mac != info.permanent_address) {
-      TETHERKIT_WARN("设备 MAC 已变（{} -> {}），feth0 未随同更新；建议重新应用网络配置以续租 DHCP",
-                     net::FormatMac(*current_mac), net::FormatMac(info.permanent_address));
-    }
   }
   return true;
 }

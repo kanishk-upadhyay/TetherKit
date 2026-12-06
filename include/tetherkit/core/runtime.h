@@ -283,6 +283,8 @@ class Runtime final : public rndis::StateMachineObserver {
   void PrintNextSteps() const;
 
   RuntimeConfig config_;
+  /// 首次打开设备后记录 VID:PID（清除 bus/address），供重连时匹配同一型号设备。
+  usb::DeviceFilter reattach_filter_;
 
   // ---- 以下组件全部**只由控制线程**创建、访问与销毁 ----
   //

@@ -72,6 +72,10 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     }
 
     func queryNetwork(interface: String, reply: @escaping (Data?, String?) -> Void) {
+        guard isActiveSessionInterface(interface, allowStarting: true) else {
+            reply(nil, L(.helperInvalidNetworkInterface))
+            return
+        }
         do {
             respond(with: try NetworkConfigurator.query(interface: interface), reply: reply)
         } catch {
@@ -165,6 +169,10 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
               authorize(authorization, reply: reply) else {
             return
         }
+        guard isActiveSessionInterface(interface, allowStarting: false) else {
+            reply(L(.helperInvalidNetworkInterface), false)
+            return
+        }
         // 界面已经校验过一遍，但 XPC 是任何本机进程都能连的，helper 必须自己再挡
         // 一道 —— 而且用的是同一份规则，不会出现两边判断不一致。
         if let message = NetworkValidator.validationMessage(for: configuration) {
@@ -203,6 +211,18 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     }
 
     // MARK: - 内部工具
+
+    /// 校验目标网卡名称是否就是当前活动会话创建的 feth 网卡。
+    /// 防止本机其他进程借 helper 的 root 权限查询或修改 en0 等系统网卡。
+    private func isActiveSessionInterface(_ interface: String, allowStarting: Bool) -> Bool {
+        guard !interface.isEmpty else { return false }
+        return withState { session in
+            guard let session else { return false }
+            let state = session.status().runState
+            let active = state == .running || state == .reconnecting || (allowStarting && state == .starting)
+            return active && session.systemInterface == interface
+        }
+    }
 
     /// 复核授权；不通过时回复错误并把第二个参数置为 true，告诉 App
     /// 「这是授权问题，重新弹框再来一次也许就成了」。
