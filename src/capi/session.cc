@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "capi_support.h"
+#include "route_supervisor.h"
 #include "tetherkit/capi/tetherkit_c.h"
 #include "tetherkit/common/i18n.h"
 #include "tetherkit/common/time.h"
@@ -70,6 +71,18 @@ class EventRing final : public tetherkit::core::RuntimeEventSink {
  public:
   /// 由控制线程调用。
   void OnRuntimeEvent(const RuntimeEvent& event) noexcept override {
+    if (event.kind == RuntimeEvent::Kind::kRunState) {
+      const auto next = static_cast<RunState>(event.b);
+      if (next == RunState::kReconnecting) {
+        tetherkit::capi::SetGlobalRouteSupervisorPaused(true);
+      } else if (next == RunState::kRunning) {
+        tetherkit::capi::SetGlobalRouteSupervisorPaused(false);
+      } else if (next == RunState::kStopping || next == RunState::kStopped ||
+                 next == RunState::kFailed) {
+        tetherkit::capi::StopGlobalRouteSupervisor();
+      }
+    }
+
     const std::lock_guard<std::mutex> guard(mutex_);
     if (count_ == kEventRingCapacity) {
       head_ = (head_ + 1) % kEventRingCapacity;
@@ -217,6 +230,7 @@ tk_result_t tk_session_stop(tk_session_t* session) {
   if (session == nullptr) {
     return TK_ERR_INVALID_ARGUMENT;
   }
+  tetherkit::capi::StopGlobalRouteSupervisor();
   session->runtime->Stop();
   return TK_OK;
 }

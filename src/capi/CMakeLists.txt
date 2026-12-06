@@ -17,6 +17,7 @@ add_library(
   net_config.cc
   orphan_cleanup.cc
   process_runner.cc
+  route_supervisor.cc
   session.cc)
 
 target_link_libraries(tk_capi PUBLIC tetherkit_base tk_version tk_core)

@@ -40,6 +40,7 @@
 #include "capi_support.h"
 #include "core_foundation_support.h"
 #include "process_runner.h"
+#include "route_supervisor.h"
 #include "tetherkit/capi/tetherkit_c.h"
 #include "tetherkit/common/i18n.h"
 #include "tetherkit/common/logging.h"
@@ -372,6 +373,34 @@ std::mutex g_global_route_mutex;
 std::string g_installed_global_router;
 std::string g_previous_global_router;
 
+[[nodiscard]] Status PromoteToGlobalDefaultRoute(std::string_view router);
+
+[[nodiscard]] tetherkit::capi::RouteSupervisor& GlobalRouteSupervisor() {
+  static auto* supervisor = new tetherkit::capi::RouteSupervisor(
+      []() -> std::optional<tetherkit::capi::RouteSnapshot> {
+        const auto current = QueryCurrentDefaultRoute();
+        if (!current.has_value()) {
+          return std::nullopt;
+        }
+        return tetherkit::capi::RouteSnapshot{
+            .interface = current->interface,
+            .gateway = current->gateway,
+        };
+      },
+      [](std::string_view router, std::optional<std::string_view> previous_router) -> bool {
+        if (previous_router.has_value() && !previous_router->empty()) {
+          const std::lock_guard<std::mutex> guard(g_global_route_mutex);
+          g_previous_global_router = std::string{*previous_router};
+        }
+        return static_cast<bool>(PromoteToGlobalDefaultRoute(router));
+      },
+      std::chrono::milliseconds{2000},
+      [](std::string_view interface_name) -> bool {
+        return ::if_nametoindex(std::string{interface_name}.c_str()) != 0;
+      });
+  return *supervisor;
+}
+
 /// 把**全局**默认路由改到指定网关。
 [[nodiscard]] Status PromoteToGlobalDefaultRoute(std::string_view router) {
   // 记录改动前的默认网关（只要它不是当前要设的 router，且不属于 feth 网卡自身）
@@ -428,13 +457,16 @@ std::string g_previous_global_router;
   }
 
   if (!set_default_route) {
+    GlobalRouteSupervisor().Stop();
     return tetherkit::Ok();
   }
   const std::optional<std::string> router = QueryDhcpRouter(interface_name);
   if (!router.has_value()) {
     return std::unexpected(Error::Generic(Tr(Msg::kCapiDhcpNoRouter)));
   }
-  return PromoteToGlobalDefaultRoute(*router);
+  TETHERKIT_RETURN_IF_ERROR(PromoteToGlobalDefaultRoute(*router));
+  GlobalRouteSupervisor().StartOrUpdate(std::string{interface_name}, *router);
+  return tetherkit::Ok();
 }
 
 [[nodiscard]] Status ApplyManual(std::string_view interface_name, const tk_ip_config_t& config) {
@@ -478,7 +510,12 @@ std::string g_previous_global_router;
     TETHERKIT_RETURN_IF_ERROR(InstallScopedDefaultRoute(interface_name, router));
     if (config.set_default_route) {
       TETHERKIT_RETURN_IF_ERROR(PromoteToGlobalDefaultRoute(router));
+      GlobalRouteSupervisor().StartOrUpdate(std::string{interface_name}, std::string{router});
+    } else {
+      GlobalRouteSupervisor().Stop();
     }
+  } else if (!config.set_default_route) {
+    GlobalRouteSupervisor().Stop();
   }
 
   if (!dns_servers.empty()) {
@@ -532,6 +569,7 @@ void ClearGlobalDefaultRoute(std::string_view interface_name) {
 }
 
 [[nodiscard]] Status ApplyNone(std::string_view interface_name) {
+  GlobalRouteSupervisor().Stop();
   ClearGlobalDefaultRoute(interface_name);
   return RunOrFail(kIpconfigPath, {"set", std::string{interface_name}, "NONE"},
                    Text(Msg::kCapiWhatClearConfig));
@@ -600,6 +638,8 @@ tk_result_t tk_net_clear(const char* interface_name, tk_error_t* out_error) {
     FillGenericError(out_error, Tr(Msg::kCapiClearNeedsRoot));
     return TK_ERR_PERMISSION;
   }
+
+  GlobalRouteSupervisor().Stop();
 
   // 先撤掉我们自己写的 DNS 键（如果有），再让 IPConfiguration 拆服务。
   // 顺序反了的话服务已经没了，键会变成没人认领的孤儿。
@@ -679,3 +719,15 @@ tk_result_t tk_net_query(const char* interface_name, tk_net_state_t* out_state,
   out_state->is_primary_default_route = PrimaryInterface(store) == interface_name;
   return TK_OK;
 }
+
+namespace tetherkit::capi {
+
+void SetGlobalRouteSupervisorPaused(bool paused) {
+  GlobalRouteSupervisor().SetPaused(paused);
+}
+
+void StopGlobalRouteSupervisor() {
+  GlobalRouteSupervisor().Stop();
+}
+
+}  // namespace tetherkit::capi

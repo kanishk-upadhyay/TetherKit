@@ -20,7 +20,8 @@ add_executable(
   test_rndis_state_machine.cc
   test_net_link.cc
   test_core_bridge.cc
-  test_capi.cc)
+  test_capi.cc
+  test_route_supervisor.cc)
 
 # tk_rndis / tk_net 都 PUBLIC 链接了 tk_common，无需重复列出（否则链接器报
 # "ignoring duplicate libraries"）。
@@ -75,7 +76,8 @@ set(TETHERKIT_TEST_SUITES
     capi.log_ring
     capi.session
     capi.process
-    capi.net_config)
+    capi.net_config
+    capi.route_supervisor)
 
 foreach(_suite IN LISTS TETHERKIT_TEST_SUITES)
   # 注意：--test-suite= 后面**不要**加引号，见上方说明。
