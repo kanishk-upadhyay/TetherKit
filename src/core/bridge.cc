@@ -56,7 +56,12 @@ Status Bridge::Start() {
   // 先让数据通道开始接收 —— 它会把帧推进 rx_ring_。
   // 顺序上必须在启动注入线程**之前**还是之后都可以（队列是有界的，满了会丢弃
   // 并计数），但先开接收能让链路一就绪就开始收，少丢几帧。
-  TETHERKIT_RETURN_IF_ERROR(data_channel_->StartReceiving(*rx_ring_, counters_.rx));
+  if (const auto status = data_channel_->StartReceiving(*rx_ring_, counters_.rx); !status) {
+    // 若部分槽位已提交后才失败，必须立刻等在飞回调回收完毕，避免后续析构
+    // rx_ring_ / counters_.rx 触发 use-after-free。
+    data_channel_->Shutdown();
+    return status;
+  }
 
   running_.store(true, std::memory_order_release);
   receive_injector_ = std::thread([this] { RunReceiveInjector(); });

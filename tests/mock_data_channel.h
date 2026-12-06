@@ -42,6 +42,9 @@ class MockDataChannel final : public usb::DataChannel {
 
   [[nodiscard]] Status StartReceiving(FrameRing& rx_ring,
                                       DirectionCounters& rx_counters) override {
+    if (start_receiving_should_fail_.load(std::memory_order_acquire)) {
+      return std::unexpected(Error::Generic("mock：按测试设置让 StartReceiving 失败"));
+    }
     rx_ring_ = &rx_ring;
     rx_counters_ = &rx_counters;
     receiving_.store(true, std::memory_order_release);
@@ -183,6 +186,10 @@ class MockDataChannel final : public usb::DataChannel {
     return drained;
   }
 
+  void SetStartReceivingShouldFail(bool fail) noexcept {
+    start_receiving_should_fail_.store(fail, std::memory_order_release);
+  }
+
   [[nodiscard]] bool ShutdownCalled() const noexcept {
     return shutdown_called_.load(std::memory_order_acquire);
   }
@@ -213,6 +220,7 @@ class MockDataChannel final : public usb::DataChannel {
   std::atomic<std::uint64_t> sent_frames_{0};
   std::atomic<std::uint32_t> accept_limit_{0xFFFF'FFFFU};
   std::atomic<bool> send_should_fail_{false};
+  std::atomic<bool> start_receiving_should_fail_{false};
   std::atomic<bool> receiving_{false};
   std::atomic<bool> shutdown_called_{false};
   std::atomic<std::uint64_t> async_send_errors_{0};

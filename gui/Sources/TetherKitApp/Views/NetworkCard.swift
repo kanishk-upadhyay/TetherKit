@@ -125,15 +125,31 @@ struct NetworkCard: View {
 
     /// 一条 DNS：输入格 + 删除，最后一条再带一个「添加」。
     private func dnsField(at index: Int) -> some View {
-        HStack(spacing: Design.Spacing.tight) {
+        let currentValue = index < model.networkConfiguration.dnsServers.count
+            ? model.networkConfiguration.dnsServers[index]
+            : ""
+        let safeBinding = Binding<String>(
+            get: {
+                index < model.networkConfiguration.dnsServers.count
+                    ? model.networkConfiguration.dnsServers[index]
+                    : ""
+            },
+            set: { newValue in
+                if index < model.networkConfiguration.dnsServers.count {
+                    model.networkConfiguration.dnsServers[index] = newValue
+                }
+            }
+        )
+        return HStack(spacing: Design.Spacing.tight) {
             AddressField(label: index == 0 ? "DNS" : "",
                          placeholder: "223.5.5.5",
-                         text: $model.networkConfiguration.dnsServers[index],
-                         isValid: model.networkConfiguration.dnsServers[index].isEmpty
-                             || NetworkValidator.isValidIPv4(model.networkConfiguration.dnsServers[index]))
+                         text: safeBinding,
+                         isValid: currentValue.isEmpty || NetworkValidator.isValidIPv4(currentValue))
 
             Button {
-                model.networkConfiguration.dnsServers.remove(at: index)
+                if index < model.networkConfiguration.dnsServers.count {
+                    model.networkConfiguration.dnsServers.remove(at: index)
+                }
             } label: {
                 Image(systemName: "minus.circle")
             }

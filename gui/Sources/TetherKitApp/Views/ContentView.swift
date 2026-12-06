@@ -117,7 +117,9 @@ struct ContentView: View {
 
     private var uninstallWarning: String {
         let base = L(.uninstallExplanation)
-        return model.status.runState == .running
+        let active = model.status.runState == .running || model.status.runState == .reconnecting ||
+            model.status.runState == .starting
+        return active
             ? L(.uninstallWhileRunningWarning) + base
             : base
     }
@@ -215,7 +217,9 @@ struct ContentView: View {
 
     /// 「更新特权组件」被点了。跑着会话才先确认 —— 见 `confirmingHelperUpdate`。
     private func requestHelperUpdate() {
-        if model.status.runState == .running {
+        let active = model.status.runState == .running || model.status.runState == .reconnecting ||
+            model.status.runState == .starting
+        if active {
             confirmingHelperUpdate = true
         } else {
             Task { await model.installHelper() }

@@ -159,7 +159,7 @@ embed_libusb() {
 
   local libusb_name
   libusb_name="$(basename "${libusb_path}")"
-  cp -a "${libusb_path}" "${destination_dir}/${libusb_name}"
+  cp -L "${libusb_path}" "${destination_dir}/${libusb_name}"
   chmod u+w "${destination_dir}/${libusb_name}"
 
   install_name_tool -change "${libusb_path}" "@loader_path/${libusb_name}" "${real_dylib}"

@@ -25,6 +25,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     /// **已经**被本进程打开了 —— 枚举的占用判定必须把它算进去，否则字符串
     /// 读取会往握手中的控制端点再插一笔传输。
     private var sessionStarting = false
+    private var shuttingDown = false
     /// 尚未被 App 取走的提示。
     private var pendingNotices: [String] = []
 
@@ -102,6 +103,27 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
 
     // MARK: - 需要授权的特权接口
 
+    func clearFailedSession(reply: @escaping (Bool) -> Void) {
+        lifecycleQueue.async { [weak self] in
+            guard let self else {
+                reply(false)
+                return
+            }
+            guard let existing = self.withState({ $0 }) else {
+                reply(true)
+                return
+            }
+            let state = existing.status().runState
+            guard state == .failed || state == .stopped else {
+                reply(false)
+                return
+            }
+            existing.stop()
+            self.stateLock.withLock { self.session = nil }
+            reply(true)
+        }
+    }
+
     func startSession(authorization: Data, configuration: Data,
                       reply: @escaping (String?, Bool) -> Void) {
         guard let configuration = decode(SessionConfiguration.self, from: configuration, reply: reply),
@@ -130,12 +152,33 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
 
             // 从构造到 start() 返回的整个握手期间把「设备已被持有」亮出来，
             // 让并发到来的 listDevices 跳过字符串读取（见那边的说明）。
-            self.stateLock.withLock { self.sessionStarting = true }
+            let shouldAbort = self.stateLock.withLock { () -> Bool in
+                if self.shuttingDown { return true }
+                self.sessionStarting = true
+                return false
+            }
+            if shouldAbort {
+                reply(L(.helperSessionStopped), false)
+                return
+            }
             defer { self.stateLock.withLock { self.sessionStarting = false } }
             do {
                 let session = try TetherKitSession(configuration: configuration)
                 try session.start()
-                self.stateLock.withLock { self.session = session }
+                let abortedDuringStart = self.stateLock.withLock { () -> Bool in
+                    if self.shuttingDown { return true }
+                    self.session = session
+                    return false
+                }
+                if abortedDuringStart {
+                    let iface = session.systemInterface
+                    if !iface.isEmpty {
+                        try? NetworkConfigurator.clear(interface: iface)
+                    }
+                    session.stop()
+                    reply(L(.helperSessionStopped), false)
+                    return
+                }
                 reply(nil, false)
             } catch {
                 reply(error.localizedDescription, false)
@@ -182,9 +225,18 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
 
         // DHCP 会阻塞到拿到租约（库内部上限 10 秒），所以必须异步回复。
         networkQueue.async { [weak self] in
+            guard let self else { return }
+            guard self.isActiveSessionInterface(interface, allowStarting: false) else {
+                reply(L(.helperInvalidNetworkInterface), false)
+                return
+            }
             do {
                 try NetworkConfigurator.apply(configuration, to: interface)
-                self?.appendNotices([L(.helperNetworkApplied, configuration.mode.displayName)])
+                if !self.isActiveSessionInterface(interface, allowStarting: false) {
+                    try? NetworkConfigurator.clear(interface: interface)
+                } else {
+                    self.appendNotices([L(.helperNetworkApplied, configuration.mode.displayName)])
+                }
                 reply(nil, false)
             } catch {
                 reply(error.localizedDescription, false)
@@ -200,14 +252,17 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     /// 内核里。落盘登记能兜住 SIGKILL，但能优雅退出时还是该优雅退出 ——
     /// 那样连「下次启动清理」这一步都省了。
     func shutdown() {
-        let session = stateLock.withLock { () -> TetherKitSession? in
-            defer { self.session = nil }
-            return self.session
+        stateLock.withLock { shuttingDown = true }
+        lifecycleQueue.sync {
+            let session = stateLock.withLock { () -> TetherKitSession? in
+                defer { self.session = nil }
+                return self.session
+            }
+            if let iface = session?.systemInterface, !iface.isEmpty {
+                try? NetworkConfigurator.clear(interface: iface)
+            }
+            session?.stop()
         }
-        if let iface = session?.systemInterface, !iface.isEmpty {
-            try? NetworkConfigurator.clear(interface: iface)
-        }
-        session?.stop()
     }
 
     // MARK: - 内部工具

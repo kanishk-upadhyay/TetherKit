@@ -67,11 +67,23 @@ fi
 
 # LaunchDaemon 对权限有硬性要求：属主必须是 root:wheel，且**不能**对组或其他
 # 用户可写。不满足时 launchd 会拒绝加载，报的是含糊的 "Service cannot load in
-# requested session"。
-chown -R root:wheel "${TOOLS_DIR}"
+# requested session"。注意只改 TetherKit 自己的文件，不碰同目录下其它软件的文件。
+chown root:wheel "${TOOLS_DIR}" "${INSTALL_PATH}" "${TOOLS_DIR}"/libtetherkit*.dylib
 chmod 755 "${TOOLS_DIR}"
 chmod 544 "${INSTALL_PATH}"
-find "${TOOLS_DIR}" -maxdepth 1 -name '*.dylib' -type f -exec chmod 444 {} +
+for dylib in "${TOOLS_DIR}"/libtetherkit*.dylib; do
+  if [[ -f "${dylib}" && ! -L "${dylib}" ]]; then
+    chmod 444 "${dylib}"
+  fi
+done
+if compgen -G "${TOOLS_DIR}/libusb-*.dylib" >/dev/null; then
+  chown root:wheel "${TOOLS_DIR}"/libusb-*.dylib
+  for dylib in "${TOOLS_DIR}"/libusb-*.dylib; do
+    if [[ -f "${dylib}" && ! -L "${dylib}" ]]; then
+      chmod 444 "${dylib}"
+    fi
+  done
+fi
 
 log "安装 ${PLIST_PATH}"
 cp "${SOURCE_DIR}/${LABEL}.plist" "${PLIST_PATH}"
@@ -127,7 +139,17 @@ fi
 # 注册
 # ------------------------------------------------------------------------------
 log "注册 LaunchDaemon"
-launchctl bootstrap system "${PLIST_PATH}"
+# launchctl bootout 是异步的，旧进程刚退出时立即 bootstrap 可能返回
+# Operation already in progress / Input/output error；用有界重试等它收尾。
+bootstrap_attempts=0
+until launchctl bootstrap system "${PLIST_PATH}" 2>/dev/null; do
+  bootstrap_attempts=$((bootstrap_attempts + 1))
+  if (( bootstrap_attempts >= 20 )); then
+    launchctl bootstrap system "${PLIST_PATH}"
+    break
+  fi
+  sleep 0.5
+done
 
 # 声明了 MachServices 的服务是**按需**拉起的，注册完不会立刻有进程 ——
 # 这是正常的，不要以为失败了。校验方式是看服务是否已登记。

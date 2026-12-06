@@ -106,10 +106,20 @@ final class HelperClient {
     ) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             let guarded = ContinuationGuard(continuation)
+            let timeoutWork = DispatchWorkItem {
+                guarded.resume(throwing: Failure.unreachable("Helper request timed out"))
+            }
+            defer { timeoutWork.cancel() }
+            DispatchQueue.global(qos: .utility).asyncAfter(
+                deadline: .now() + HelperConstants.requestTimeout,
+                execute: timeoutWork
+            )
             let proxy = connection().remoteObjectProxyWithErrorHandler { error in
+                timeoutWork.cancel()
                 guarded.resume(throwing: Failure.unreachable(error.localizedDescription))
             }
             guard let typed = proxy as? TetherKitHelperProtocol else {
+                timeoutWork.cancel()
                 guarded.resume(throwing: Failure.malformedResponse)
                 return
             }
@@ -220,6 +230,14 @@ final class HelperClient {
             proxy.applyNetwork(authorization: authorization, interface: interface,
                                configuration: payload) { message, authorizationFailed in
                 Self.finish(message, authorizationFailed, guarded)
+            }
+        }
+    }
+
+    func clearFailedSession() async throws -> Bool {
+        try await invoke { proxy, guarded in
+            proxy.clearFailedSession { cleared in
+                guarded.resume(returning: cleared)
             }
         }
     }

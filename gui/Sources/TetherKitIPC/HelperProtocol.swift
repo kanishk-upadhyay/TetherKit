@@ -69,4 +69,8 @@ import Foundation
     /// 不是整数：将来加语言时，旧 helper 收到不认识的值会原样忽略，而不是
     /// 把它当成某个碰巧存在的枚举值。
     func setLanguage(_ rawValue: String, reply: @escaping () -> Void)
+
+    /// 清理已处于终端状态（failed / stopped）的旧会话壳，不要求授权。
+    /// 若会话仍在运行或重连中则拒绝清理并返回 false。
+    func clearFailedSession(reply: @escaping (Bool) -> Void)
 }

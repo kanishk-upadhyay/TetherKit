@@ -311,7 +311,24 @@ void Runtime::RunControlLoop() {
 
     // ---- 状态机的周期性工作：保活 + 排空设备推送的消息 ----
     if (const auto status = state_machine_->Poll(); !status) {
-      RecordFatal(std::move(status).error());
+      const Error& err = status.error();
+      const bool is_usb_disconnect =
+          (bridge_ != nullptr && bridge_->DeviceGone()) ||
+          (err.Domain() == ErrorDomain::kLibUsb &&
+           (err.Code() == LIBUSB_ERROR_NO_DEVICE || err.Code() == LIBUSB_ERROR_IO ||
+            err.Code() == LIBUSB_ERROR_PIPE));
+      if (is_usb_disconnect) {
+        TETHERKIT_WARN("控制通道检测到设备断开（{}），进入自动重连", err.ToString());
+        HandleDeviceLost();
+        if (fatal_error_.load(std::memory_order_acquire)) {
+          break;
+        }
+        previous = bridge_->Snapshot();
+        last_stats_nanos = MonotonicNanos();
+        consecutive_idle_reports = 0;
+        continue;
+      }
+      RecordFatal(err);
       break;
     }
 

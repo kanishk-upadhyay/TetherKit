@@ -187,6 +187,9 @@ final class AppModel {
     private var autoApplyAttempts = 0
     private var isAutoApplying = false
     private var suppressAutoApplyForCurrentSession = false
+    private var autoApplyEpoch = 0
+    private var isRefreshing = false
+    private var helperLanguageSynced = false
     private static let maxAutoApplyAttempts = 2
     private static let autoApplyDefaultsKey = "TetherKitAutoApplyNetwork"
 
@@ -321,6 +324,10 @@ final class AppModel {
     // MARK: - 轮询
 
     private func refresh() async {
+        guard !isRefreshing else { return }
+        isRefreshing = true
+        defer { isRefreshing = false }
+
         do {
             let (revision, version) = HelperConstants.decodeVersion(try await client.helperVersion())
             guard revision == HelperConstants.protocolRevision else {
@@ -329,14 +336,20 @@ final class AppModel {
                 // 协议对不上时不再另报版本不一致：那张卡本来就是要用户去更新组件，
                 // 同一件事说两遍只会让人怀疑是两个问题。
                 helperVersionMismatch = nil
+                helperLanguageSynced = false
                 // 接口对不上就别继续发请求了 —— 参数与应答的形状都可能不一致。
                 return
             }
             helperAvailability = .available(version: version)
             helperVersionMismatch = Self.versionMismatch(installed: version)
+            if !helperLanguageSynced {
+                helperLanguageSynced = true
+                await client.setLanguage(L10n.apply(languagePreference))
+            }
         } catch {
             helperAvailability = .missing(reason: error.localizedDescription)
             helperVersionMismatch = nil
+            helperLanguageSynced = false
             // 连不上就别再发后续请求了 —— 每一个都会重复同样的失败，
             // 只会把日志刷满。
             return
@@ -385,15 +398,19 @@ final class AppModel {
            !suppressAutoApplyForCurrentSession,
            autoApplyAttempts < Self.maxAutoApplyAttempts,
            networkConfiguration.mode != .none,
+           NetworkValidator.validationMessage(for: networkConfiguration) == nil,
+           cachedAuthorization != nil,
            status.runState == .running,
            !status.systemInterface.isEmpty,
            !networkState.hasAddress,
            !isBusy {
             isAutoApplying = true
             autoApplyAttempts += 1
+            let epoch = autoApplyEpoch
             Task {
                 defer { isAutoApplying = false }
                 let succeeded = await applyNetworkConfiguration(isAutomatic: true)
+                guard epoch == self.autoApplyEpoch else { return }
                 if !succeeded {
                     suppressAutoApplyForCurrentSession = true
                 } else if !networkState.hasAddress,
@@ -425,12 +442,17 @@ final class AppModel {
             (previousStatus?.runState == .reconnecting && fresh.runState == .running) {
             autoApplyAttempts = 0
             suppressAutoApplyForCurrentSession = false
+            autoApplyEpoch &+= 1
+        }
+
+        if fresh.runState == .reconnecting {
+            throughput = .zero
         }
 
         guard let previous = previousStatus,
               fresh.runState == .running || fresh.runState == .reconnecting,
               fresh.monotonicNanos > previous.monotonicNanos else {
-            if fresh.runState != .running, fresh.runState != .reconnecting {
+            if fresh.runState != .running {
                 throughput = .zero
             }
             return
@@ -543,10 +565,9 @@ final class AppModel {
         }
     }
 
-    /// 清除错误状态并将界面重置回就绪/待机。
+    /// 清除错误状态并将界面重置回就绪/待机（不需要重新授权）。
     func dismissError() async {
-        await stopSession()
-        if status.runState == .failed {
+        if (try? await client.clearFailedSession()) == true {
             status = .idle
         }
         await refresh()
@@ -564,16 +585,21 @@ final class AppModel {
             return false
         }
         if let message = NetworkValidator.validationMessage(for: networkConfiguration) {
-            alertMessage = message
+            if !isAutomatic {
+                alertMessage = message
+            }
             return false
         }
 
         if !isAutomatic {
             suppressAutoApplyForCurrentSession = false
+            isBusy = true
         }
-
-        isBusy = true
-        defer { isBusy = false }
+        defer {
+            if !isAutomatic {
+                isBusy = false
+            }
+        }
 
         return await authorized { [self] authorization in
             try await client.applyNetwork(authorization: authorization, interface: interface,

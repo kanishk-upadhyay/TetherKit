@@ -79,12 +79,14 @@ class RouteSupervisor final {
   std::chrono::milliseconds poll_interval_;
   IsInterfaceAliveFn is_interface_alive_;
 
+  mutable std::mutex lifecycle_mutex_;
   mutable std::mutex mutex_;
   std::condition_variable cv_;
   bool running_ = false;
   bool paused_ = false;
   bool stop_requested_ = false;
   bool wake_requested_ = false;
+  std::uint64_t target_generation_ = 0;
   std::string desired_interface_;
   std::string desired_router_;
   std::thread thread_;

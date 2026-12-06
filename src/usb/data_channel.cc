@@ -132,7 +132,10 @@ Status UsbDataChannel::StartReceiving(FrameRing& rx_ring, DirectionCounters& rx_
   rx_counters_ = &rx_counters;
 
   for (Slot& slot : rx_pool_) {
-    TETHERKIT_RETURN_IF_ERROR(SubmitReceive(slot));
+    if (const auto status = SubmitReceive(slot); !status) {
+      Shutdown();
+      return status;
+    }
   }
   TETHERKIT_DEBUG_TR(Msg::kUsbBulkInSubmitted, rx_pool_.size());
   return Ok();
@@ -227,6 +230,7 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
       TETHERKIT_WARN_TR(Msg::kUsbBulkInStall);
       if (const auto status = device_->ClearHalt(device_->BulkInEndpoint()); !status) {
         TETHERKIT_ERROR_TR(Msg::kUsbBulkInClearHaltFailed, status.error().ToString());
+        device_gone_.store(true, std::memory_order_release);
         should_resubmit = false;
       }
       break;
@@ -256,6 +260,7 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
       constexpr std::uint32_t kMaxConsecutiveRxErrors = 32;
       if (rx_consecutive_errors_.fetch_add(1, std::memory_order_relaxed) + 1 >=
           kMaxConsecutiveRxErrors) {
+        device_gone_.store(true, std::memory_order_release);
         should_resubmit = false;
       }
       break;
@@ -387,7 +392,21 @@ Result<SendOutcome> UsbDataChannel::SendFrames(std::span<const FrameView> frames
     slot.transfer->flags = 0;
 
     outstanding_.fetch_add(1, std::memory_order_acq_rel);
-    const int rc = ::libusb_submit_transfer(slot.transfer);
+    int rc = ::libusb_submit_transfer(slot.transfer);
+    if (rc == LIBUSB_ERROR_PIPE) {
+      outstanding_.fetch_sub(1, std::memory_order_acq_rel);
+      if (const auto clear_status = device_->ClearHalt(device_->BulkOutEndpoint()); clear_status) {
+        outstanding_.fetch_add(1, std::memory_order_acq_rel);
+        rc = ::libusb_submit_transfer(slot.transfer);
+      } else {
+        TETHERKIT_WARN("Bulk OUT ClearHalt 失败：{}", clear_status.error().ToString());
+        if (!tx_free_slots_->TryPush(slot_index)) {
+          TETHERKIT_ERROR_TR(Msg::kUsbReturnTxSlotFailed, slot_index);
+        }
+        async_send_errors_.fetch_add(1, std::memory_order_relaxed);
+        return std::unexpected(clear_status.error());
+      }
+    }
     if (rc != LIBUSB_SUCCESS) {
       outstanding_.fetch_sub(1, std::memory_order_acq_rel);
       if (!tx_free_slots_->TryPush(slot_index)) {

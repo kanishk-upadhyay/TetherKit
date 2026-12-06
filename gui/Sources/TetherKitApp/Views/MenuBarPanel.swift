@@ -67,6 +67,13 @@ struct MenuBarPanel: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
+            case .starting, .stopping:
+                HStack(spacing: Design.Spacing.tight) {
+                    ProgressView().controlSize(.small)
+                    Text(Design.statusLabel(for: status))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             default:
                 idleHint
             }
@@ -128,6 +135,7 @@ struct MenuBarPanel: View {
     private var actions: some View {
         let isRunning = status.runState == .running
         let isReconnecting = status.runState == .reconnecting
+        let isStartingOrStopping = status.runState == .starting || status.runState == .stopping
         let shouldStop = isRunning || isReconnecting
 
         return VStack(alignment: .leading, spacing: Design.Spacing.small) {
@@ -142,7 +150,7 @@ struct MenuBarPanel: View {
                     }
                 } label: {
                     HStack(spacing: Design.Spacing.tight) {
-                        if model.isBusy || isReconnecting {
+                        if model.isBusy || isReconnecting || isStartingOrStopping {
                             ProgressView().controlSize(.small)
                         } else {
                             Image(systemName: shouldStop ? "stop.fill" : "play.fill")
@@ -153,8 +161,8 @@ struct MenuBarPanel: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .tint(isRunning ? .red : .accentColor)
-                // 重连期间允许点「取消重连」把会话拉回待机；只在 isBusy 时锁死。
-                .disabled(model.isBusy || (!isRunning && model.devices.isEmpty && !isReconnecting))
+                // 重连期间允许点「取消重连」把会话拉回待机；starting/stopping 或 isBusy 时锁定。
+                .disabled(model.isBusy || isStartingOrStopping || (!shouldStop && model.devices.isEmpty))
 
                 Button {
                     dismiss()

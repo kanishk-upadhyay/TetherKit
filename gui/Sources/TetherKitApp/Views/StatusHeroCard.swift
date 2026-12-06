@@ -123,6 +123,7 @@ struct StatusHeroCard: View {
     private var actionButton: some View {
         let isRunning = model.status.runState == .running
         let isReconnecting = model.status.runState == .reconnecting
+        let isStartingOrStopping = model.status.runState == .starting || model.status.runState == .stopping
         let shouldStop = isRunning || isReconnecting
         let isBusy = model.isBusy
 
@@ -136,7 +137,7 @@ struct StatusHeroCard: View {
             }
         } label: {
             HStack(spacing: Design.Spacing.tight) {
-                if isBusy || isReconnecting {
+                if isBusy || isReconnecting || isStartingOrStopping {
                     ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: shouldStop ? "stop.fill" : "play.fill")
@@ -148,9 +149,9 @@ struct StatusHeroCard: View {
         .buttonStyle(.borderedProminent)
         .controlSize(.large)
         .tint(isRunning ? .red : .accentColor)
-        // 重连期间允许点「取消重连」把会话拉回待机；只在 isBusy 时锁死。
-        .disabled(isBusy || (!isRunning && model.devices.isEmpty && !isReconnecting))
-        .help(model.devices.isEmpty && !isRunning && !isReconnecting ? L(.connectDisabledHint) : "")
+        // 重连期间允许点「取消重连」把会话拉回待机；starting/stopping 或 isBusy 时锁定。
+        .disabled(isBusy || isStartingOrStopping || (!shouldStop && model.devices.isEmpty))
+        .help(model.devices.isEmpty && !shouldStop && !isStartingOrStopping ? L(.connectDisabledHint) : "")
     }
 }
 

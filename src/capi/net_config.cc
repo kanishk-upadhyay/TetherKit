@@ -374,6 +374,7 @@ std::string g_installed_global_router;
 std::string g_previous_global_router;
 
 [[nodiscard]] Status PromoteToGlobalDefaultRoute(std::string_view router);
+void ClearGlobalDefaultRoute(std::string_view interface_name);
 
 [[nodiscard]] tetherkit::capi::RouteSupervisor& GlobalRouteSupervisor() {
   static auto* supervisor = new tetherkit::capi::RouteSupervisor(
@@ -458,6 +459,7 @@ std::string g_previous_global_router;
 
   if (!set_default_route) {
     GlobalRouteSupervisor().Stop();
+    ClearGlobalDefaultRoute(interface_name);
     return tetherkit::Ok();
   }
   const std::optional<std::string> router = QueryDhcpRouter(interface_name);
@@ -513,9 +515,11 @@ std::string g_previous_global_router;
       GlobalRouteSupervisor().StartOrUpdate(std::string{interface_name}, std::string{router});
     } else {
       GlobalRouteSupervisor().Stop();
+      ClearGlobalDefaultRoute(interface_name);
     }
   } else if (!config.set_default_route) {
     GlobalRouteSupervisor().Stop();
+    ClearGlobalDefaultRoute(interface_name);
   }
 
   if (!dns_servers.empty()) {
@@ -728,6 +732,14 @@ void SetGlobalRouteSupervisorPaused(bool paused) {
 
 void StopGlobalRouteSupervisor() {
   GlobalRouteSupervisor().Stop();
+  bool had_installed = false;
+  {
+    const std::lock_guard<std::mutex> guard(g_global_route_mutex);
+    had_installed = !g_installed_global_router.empty() || !g_previous_global_router.empty();
+  }
+  if (had_installed) {
+    ClearGlobalDefaultRoute({});
+  }
 }
 
 }  // namespace tetherkit::capi

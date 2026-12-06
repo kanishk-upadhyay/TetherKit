@@ -549,4 +549,16 @@ TEST_CASE("设备断开（DeviceGone）时立即暴露状态且丢弃出站帧�
   bridge.Stop();
 }
 
+TEST_CASE("Bridge::Start() 失败时立即 Shutdown 数据通道避免 UAF") {
+  MockDataChannel channel;
+  channel.SetStartReceivingShouldFail(true);
+  LoopbackLink link(LoopbackConfig{.inbound_capacity = 64, .sent_capacity = 64});
+  Bridge bridge(channel, link, TestConfig());
+
+  const auto status = bridge.Start();
+  REQUIRE_FALSE(status.has_value());
+  CHECK_FALSE(bridge.Running());
+  CHECK(channel.ShutdownCalled());
+}
+
 }  // TEST_SUITE("core.bridge")

@@ -79,11 +79,13 @@ RouteSupervisor::~RouteSupervisor() {
 }
 
 void RouteSupervisor::StartOrUpdate(std::string interface_name, std::string router) {
+  const std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex_);
   std::thread stale_thread;
   {
     const std::lock_guard<std::mutex> guard(mutex_);
     desired_interface_ = std::move(interface_name);
     desired_router_ = std::move(router);
+    ++target_generation_;
     paused_ = false;
     if (running_) {
       wake_requested_ = true;
@@ -100,6 +102,7 @@ void RouteSupervisor::StartOrUpdate(std::string interface_name, std::string rout
   if (stale_thread.joinable()) {
     stale_thread.join();
   }
+  const std::lock_guard<std::mutex> guard(mutex_);
   thread_ = std::thread([this] { RunLoop(); });
 }
 
@@ -116,6 +119,7 @@ void RouteSupervisor::SetPaused(bool paused) {
 }
 
 void RouteSupervisor::Stop() {
+  const std::lock_guard<std::mutex> lifecycle_guard(lifecycle_mutex_);
   std::thread to_join;
   {
     const std::lock_guard<std::mutex> guard(mutex_);
@@ -154,6 +158,7 @@ bool RouteSupervisor::IsPaused() const noexcept {
 void RouteSupervisor::CheckOnce() {
   std::string interface_name;
   std::string router;
+  std::uint64_t generation = 0;
   {
     const std::lock_guard<std::mutex> guard(mutex_);
     if (stop_requested_ || !running_ || paused_) {
@@ -161,6 +166,7 @@ void RouteSupervisor::CheckOnce() {
     }
     interface_name = desired_interface_;
     router = desired_router_;
+    generation = target_generation_;
   }
   if (interface_name.empty() || router.empty() || !query_route_ || !promote_route_) {
     return;
@@ -168,9 +174,11 @@ void RouteSupervisor::CheckOnce() {
 
   if (is_interface_alive_ && !is_interface_alive_(interface_name)) {
     const std::lock_guard<std::mutex> guard(mutex_);
-    running_ = false;
-    stop_requested_ = true;
-    cv_.notify_all();
+    if (target_generation_ == generation) {
+      running_ = false;
+      stop_requested_ = true;
+      cv_.notify_all();
+    }
     return;
   }
 
