@@ -21,6 +21,7 @@ add_executable(
   test_net_link.cc
   test_core_bridge.cc
   test_core_runtime.cc
+  test_core_mac_sync.cc
   test_usb_rx_policy.cc
   test_capi.cc
   test_route_supervisor.cc)
@@ -76,6 +77,7 @@ set(TETHERKIT_TEST_SUITES
     net.feth
     core.bridge
     core.runtime
+    core.mac_sync
     usb.rx_policy
     capi.support
     capi.basics

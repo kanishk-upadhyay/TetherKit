@@ -11,6 +11,7 @@
 #include "tetherkit/common/scheduling.h"
 #include "tetherkit/common/time.h"
 
+#include "mac_sync_policy.h"
 #include "reconnect_policy.h"
 
 namespace tetherkit::core {
@@ -199,6 +200,9 @@ Status Runtime::RunStartSequence() {
     }
     TETHERKIT_ASSIGN_OR_RETURN(auto pair, net::FethPair::Create(parameters.mtu, system_mac));
     feth_pair_ = std::make_unique<net::FethPair>(std::move(pair));
+    if (system_mac != nullptr) {
+      applied_system_mac_ = adopted;
+    }
   } else if (feth_pair_ != nullptr) {
     // 重连时保留 feth 网卡和路由，但需要把设备新协商的 MTU 与 MAC 同步到已有网卡。
     if (const auto sys_mtu = feth_pair_->SystemSide().QueryMtu();
@@ -217,18 +221,21 @@ Status Runtime::RunStartSequence() {
     }
 
     if (config_.adopt_device_mac && info.has_permanent_address) {
-      const auto current_mac = feth_pair_->SystemSide().QueryMacAddress();
       const auto driver_mac = feth_pair_->DriverSide().QueryMacAddress();
-      const bool collides_with_driver =
-          driver_mac.has_value() && *driver_mac == info.permanent_address;
-      if (collides_with_driver) {
-        TETHERKIT_WARN("设备 MAC（{}）与驱动侧 feth 冲突，跳过同步",
-                       net::FormatMac(info.permanent_address).data());
-      } else if (current_mac.has_value() && *current_mac != info.permanent_address) {
+      const auto current_mac = feth_pair_->SystemSide().QueryMacAddress();
+      const bool has_applied = applied_system_mac_.has_value();
+      const detail::Mac applied = has_applied ? *applied_system_mac_ : detail::Mac{};
+      const detail::Mac device_mac = info.permanent_address;
+      const bool has_driver = driver_mac.has_value();
+      const detail::Mac driver = has_driver ? *driver_mac : detail::Mac{};
+
+      if (detail::ShouldSyncSystemMac(config_.adopt_device_mac, info.has_permanent_address,
+                                      has_applied, applied, device_mac, has_driver, driver)) {
         TETHERKIT_WARN("设备 MAC 已变（{} -> {}），正在同步更新 feth 系统侧 MAC",
-                       net::FormatMac(*current_mac).data(),
+                       has_applied ? net::FormatMac(*applied_system_mac_).data() : "<unknown>",
                        net::FormatMac(info.permanent_address).data());
         // SIOCSIFLLADDR 需要在接口 DOWN 时调用；只短暂 down/up 系统侧（BPF 挂在驱动侧）。
+        // ⚠️ 只有设备 MAC 真变了才走这里：down/up 会丢掉仍有效的 IPv4 与路由。
         const auto down_status = feth_pair_->SystemSide().SetUp(false);
         const auto mac_status =
             down_status ? feth_pair_->SystemSide().SetMacAddress(info.permanent_address)
@@ -237,7 +244,25 @@ Status Runtime::RunStartSequence() {
         if (!mac_status || !up_status) {
           TETHERKIT_WARN("同步 feth 系统侧 MAC 失败：{}；建议重新应用网络配置",
                          (!mac_status ? mac_status : up_status).error().ToString());
+        } else {
+          applied_system_mac_ = info.permanent_address;
+          // 读回值仅用于诊断：真机上它可能与刚写入的值分叉，不能反过来驱动逻辑。
+          if (const auto readback = feth_pair_->SystemSide().QueryMacAddress();
+              readback.has_value() && *readback != info.permanent_address) {
+            TETHERKIT_INFO("feth 系统侧 MAC 读回 {} 与写入 {} 不一致（已知平台行为）",
+                           net::FormatMac(*readback).data(),
+                           net::FormatMac(info.permanent_address).data());
+          }
         }
+      } else if (has_driver && driver == device_mac) {
+        TETHERKIT_WARN("设备 MAC（{}）与驱动侧 feth 冲突，跳过同步",
+                       net::FormatMac(info.permanent_address).data());
+      } else if (has_applied && applied == device_mac) {
+        // 设备 MAC 未变：即使 ifconfig 读回值不同也不动接口，保住现有租约。
+        TETHERKIT_TRACE("设备 MAC 未变（{}），跳过 feth 同步",
+                        net::FormatMac(info.permanent_address).data());
+      } else if (current_mac.has_value()) {
+        TETHERKIT_TRACE("重连：保留当前 feth 系统侧 MAC（无历史记录）");
       }
     }
   }

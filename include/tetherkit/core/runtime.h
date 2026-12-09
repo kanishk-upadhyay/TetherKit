@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -285,6 +286,11 @@ class Runtime final : public rndis::StateMachineObserver {
   RuntimeConfig config_;
   /// 首次打开设备后记录 VID:PID（清除 bus/address），供重连时匹配同一型号设备。
   usb::DeviceFilter reattach_filter_;
+  /// 本次运行最后一次成功写入 feth 系统侧的 MAC。
+  ///
+  /// 只用于判断「设备的 MAC 是否真的变了」——**不要**拿 QueryMacAddress()
+  /// 的读回值比较，二者在真机上会分叉，见 src/core/mac_sync_policy.h。
+  std::optional<net::MacAddress> applied_system_mac_;
 
   // ---- 以下组件全部**只由控制线程**创建、访问与销毁 ----
   //
