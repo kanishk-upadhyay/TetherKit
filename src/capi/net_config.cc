@@ -439,6 +439,42 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
   return IsValidIpv4(router) ? std::optional{router} : std::nullopt;
 }
 
+/// 读 IPConfiguration 记录的配置方式（`ipconfig getsummary` 里的 ConfigMethod）。
+///
+/// 用来区分「这张网卡已经是 DHCP 并且有地址」与「刚从静态/NONE 切过来」。
+/// 前者重复 apply 必须无破坏，后者才需要拆掉旧配置重新请求租约。
+[[nodiscard]] std::optional<std::string> QueryConfigMethod(std::string_view interface_name) {
+  const auto result = RunTool(kIpconfigPath, {"getsummary", std::string{interface_name}});
+  if (!result || !result->Succeeded()) {
+    return std::nullopt;
+  }
+  const std::string_view output{result->output};
+  constexpr std::string_view kKey = "ConfigMethod";
+  const auto key = output.find(kKey);
+  if (key == std::string_view::npos) {
+    return std::nullopt;
+  }
+  const auto colon = output.find(':', key + kKey.size());
+  if (colon == std::string_view::npos) {
+    return std::nullopt;
+  }
+  auto begin = colon + 1;
+  while (begin < output.size() && (output[begin] == ' ' || output[begin] == '\t')) {
+    ++begin;
+  }
+  auto end = begin;
+  while (end < output.size() && output[end] != '\n' && output[end] != '\r') {
+    ++end;
+  }
+  while (end > begin && (output[end - 1] == ' ' || output[end - 1] == '\t')) {
+    --end;
+  }
+  if (end == begin) {
+    return std::nullopt;
+  }
+  return std::string{output.substr(begin, end - begin)};
+}
+
 [[nodiscard]] Status ApplyDhcp(std::string_view interface_name, bool set_default_route) {
   TETHERKIT_INFO("正在为 {} 配置 DHCP（set_default_route={}）", interface_name, set_default_route);
   const bool was_supervising = GlobalRouteSupervisor().IsRunning();
@@ -454,8 +490,38 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
     }
   } resume_guard{was_supervising};
 
-  // 若网卡上已有旧租约（例如重连换了 MAC），先 NONE 再 DHCP 才能拿到匹配新 MAC 的租约。
-  if (QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
+  // 已经是 DHCP 且仍持有地址：这是重连或重复 apply 的常态。
+  //
+  // 旧实现无条件 `ipconfig set NONE` 再 DHCP，等于把一个**还在生效**的租约
+  // 主动拆掉再等对面重新分配 —— 实测重连后阻塞 10 秒超时，期间 IPv4 与默认
+  // 路由都是空的。保留租约，只重新确认/提升默认路由即可。
+  const bool has_address = QueryAddress(interface_name, SIOCGIFADDR).has_value();
+  const auto config_method = QueryConfigMethod(interface_name);
+  if (has_address && config_method.has_value() && *config_method == "DHCP") {
+    const auto existing_router = QueryDhcpRouter(interface_name);
+    if (!set_default_route) {
+      resume_guard.active = false;
+      GlobalRouteSupervisor().Stop();
+      ClearGlobalDefaultRoute(interface_name);
+      TETHERKIT_INFO("{} 已有 DHCP 租约，保留现有地址（不接管默认路由）", interface_name);
+      return tetherkit::Ok();
+    }
+    if (existing_router.has_value()) {
+      TETHERKIT_RETURN_IF_ERROR(PromoteToGlobalDefaultRoute(*existing_router));
+      resume_guard.active = false;
+      GlobalRouteSupervisor().StartOrUpdate(std::string{interface_name}, *existing_router);
+      TETHERKIT_INFO("{} 已有 DHCP 租约，复用地址与默认路由 -> {}", interface_name,
+                     *existing_router);
+      return tetherkit::Ok();
+    }
+    // 地址还在但读不到网关：不要拆租约，交给守护器用上一次的网关继续修复。
+    TETHERKIT_WARN("{} 已有 DHCP 地址但读不到网关，保留地址并等待路由守护器修复", interface_name);
+    return tetherkit::Ok();
+  }
+
+  // 若网卡上已有旧租约（例如从静态切到 DHCP，或重连换了 MAC），先 NONE 再 DHCP
+  // 才能拿到匹配新配置的租约。
+  if (has_address) {
     static_cast<void>(RunTool(kIpconfigPath, {"set", std::string{interface_name}, "NONE"}));
   }
   TETHERKIT_RETURN_IF_ERROR(
