@@ -63,6 +63,10 @@ struct DeviceCandidate {
   std::uint16_t product_id = 0;
   std::uint8_t bus_number = 0;
   std::uint8_t device_address = 0;
+  /// USB 序列号（iSerialNumber）。设备不提供时为空。
+  ///
+  /// 重连优先用它锁定同一台设备：VID:PID 相同不代表是同一台。
+  std::string serial;
 
   /// 通信类接口（承载控制通道 + 中断通知）。
   std::uint8_t control_interface = 0;
@@ -84,6 +88,8 @@ struct DeviceFilter {
   /// 只匹配指定总线上的指定地址（两者必须同时给出）。
   std::uint8_t bus_number = 0;
   std::uint8_t device_address = 0;
+  /// 非空时按 USB 序列号匹配（优先于 VID:PID 的粗略匹配）。
+  std::string serial;
 };
 
 /// 枚举当前连接的、看起来像 RNDIS 的设备。

@@ -1,6 +1,7 @@
 #include "tetherkit/usb/device.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <format>
@@ -9,6 +10,8 @@
 #include "tetherkit/common/byte_order.h"
 #include "tetherkit/common/i18n.h"
 #include "tetherkit/common/logging.h"
+
+#include "device_filter_policy.h"
 
 namespace tetherkit::usb {
 namespace {
@@ -29,6 +32,30 @@ constexpr std::uint8_t kAndroidQuirkDataInterface = 1;
     const ::libusb_interface_descriptor& descriptor) {
   return rndis::InterfaceSignature{descriptor.bInterfaceClass, descriptor.bInterfaceSubClass,
                                    descriptor.bInterfaceProtocol};
+}
+
+/// 读取 USB 序列号（iSerialNumber）。
+///
+/// 需要先打开设备才能读字符串描述符；读完立刻关闭，不声明任何接口。失败时
+/// 返回空串 —— 没有序列号只是退回 VID:PID 匹配，不该让整个枚举失败。
+[[nodiscard]] std::string ReadSerialNumber(::libusb_device* device,
+                                           const ::libusb_device_descriptor& descriptor) {
+  if (descriptor.iSerialNumber == 0) {
+    return {};
+  }
+  ::libusb_device_handle* handle = nullptr;
+  if (::libusb_open(device, &handle) != LIBUSB_SUCCESS || handle == nullptr) {
+    return {};
+  }
+  std::array<char, 256> buffer{};
+  const int length = ::libusb_get_string_descriptor_ascii(
+      handle, descriptor.iSerialNumber, reinterpret_cast<unsigned char*>(buffer.data()),
+      static_cast<int>(buffer.size()));
+  ::libusb_close(handle);
+  if (length <= 0) {
+    return {};
+  }
+  return std::string{buffer.data(), static_cast<std::size_t>(length)};
 }
 
 /// 在接口的 extra 描述符里找 CDC 功能描述符。
@@ -146,6 +173,13 @@ Result<std::vector<DeviceCandidate>> FindRndisDevices(const Context& context,
     if (filter.product_id != 0 && device_descriptor.idProduct != filter.product_id) {
       continue;
     }
+    // 序列号需要打开设备才能读；先按 VID:PID 缩小范围，避免为无关设备做无用打开。
+    const std::string serial = ReadSerialNumber(device, device_descriptor);
+    if (!detail::MatchesDeviceFilter(device_descriptor.idVendor, device_descriptor.idProduct,
+                                     serial, filter.vendor_id, filter.product_id,
+                                     filter.serial)) {
+      continue;
+    }
     const std::uint8_t bus = ::libusb_get_bus_number(device);
     const std::uint8_t address = ::libusb_get_device_address(device);
     if (filter.bus_number != 0 && (bus != filter.bus_number || address != filter.device_address)) {
@@ -182,6 +216,7 @@ Result<std::vector<DeviceCandidate>> FindRndisDevices(const Context& context,
           candidate.product_id = device_descriptor.idProduct;
           candidate.bus_number = bus;
           candidate.device_address = address;
+          candidate.serial = serial;
           candidate.control_interface = descriptor.bInterfaceNumber;
           candidate.signature = signature;
 

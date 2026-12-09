@@ -156,6 +156,8 @@ Status Runtime::RunStartSequence() {
   reattach_filter_ = usb::DeviceFilter{
       .vendor_id = chosen.vendor_id,
       .product_id = chosen.product_id,
+      // 有序列号就按序列号锁定同一台；没有则退回 VID:PID（见 device_filter_policy.h）。
+      .serial = chosen.serial,
   };
   TETHERKIT_ASSIGN_OR_RETURN(device_, usb::Device::Open(*usb_context_, chosen));
   RefreshSnapshot();

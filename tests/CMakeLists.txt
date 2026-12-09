@@ -23,6 +23,7 @@ add_executable(
   test_core_runtime.cc
   test_core_mac_sync.cc
   test_usb_rx_policy.cc
+  test_usb_device_filter.cc
   test_capi.cc
   test_route_supervisor.cc)
 
@@ -79,6 +80,7 @@ set(TETHERKIT_TEST_SUITES
     core.runtime
     core.mac_sync
     usb.rx_policy
+    usb.device_filter
     capi.support
     capi.basics
     capi.log_ring
