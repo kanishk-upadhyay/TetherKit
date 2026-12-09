@@ -250,10 +250,10 @@ final class HelperClient {
         }
     }
 
-    func clearFailedSession() async throws -> Bool {
-        try await invoke { proxy, guarded in
-            proxy.clearFailedSession { cleared in
-                guarded.resume(returning: cleared)
+    func clearFailedSession(authorization: Data) async throws {
+        try await invokeVoid { proxy, guarded in
+            proxy.clearFailedSession(authorization: authorization) { message, authorizationFailed in
+                Self.finish(message, authorizationFailed, guarded)
             }
         }
     }

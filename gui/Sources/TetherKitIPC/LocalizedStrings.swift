@@ -87,6 +87,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     case helperSessionAlreadyRunning
     case helperInvalidNetworkInterface
     case helperSessionStopped
+    case helperClearFailedNotTerminal
     case helperNetworkApplied
     case helperRequestDecodeFailed
     case helperReplyEncodeFailed
@@ -381,6 +382,9 @@ extension L10nKey {
             return ("只能操作当前活动会话的虚拟网卡",
                     "Network operations are only allowed on the active session interface")
         case .helperSessionStopped: return ("会话已停止", "Session stopped")
+        case .helperClearFailedNotTerminal:
+            return ("只能清理已停止或已失败的会话",
+                    "Only a stopped or failed session can be cleared")
         case .helperNetworkApplied:
             return ("已应用网络配置：%@", "Applied the network configuration: %@")
         case .helperRequestDecodeFailed:

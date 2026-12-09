@@ -107,19 +107,22 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
 
     // MARK: - 需要授权的特权接口
 
-    func clearFailedSession(reply: @escaping (Bool) -> Void) {
+    func clearFailedSession(authorization: Data, reply: @escaping (String?, Bool) -> Void) {
+        guard authorize(authorization, reply: reply) else {
+            return
+        }
         lifecycleQueue.async { [weak self] in
             guard let self else {
-                reply(false)
+                reply(L(.helperSessionStopped), false)
                 return
             }
             guard let existing = self.withState({ $0 }) else {
-                reply(true)
+                reply(nil, false)
                 return
             }
             let state = existing.status().runState
             guard state == .failed || state == .stopped else {
-                reply(false)
+                reply(L(.helperClearFailedNotTerminal), false)
                 return
             }
             existing.stop()
@@ -129,7 +132,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                 self.sawReconnecting = false
                 self.reconnectReapplyInFlight = false
             }
-            reply(true)
+            reply(nil, false)
         }
     }
 

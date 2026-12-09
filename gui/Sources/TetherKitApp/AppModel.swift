@@ -564,9 +564,15 @@ final class AppModel {
         }
     }
 
-    /// 清除错误状态并将界面重置回就绪/待机（不需要重新授权）。
+    /// 清除错误状态并将界面重置回就绪/待机。
+    ///
+    /// 清理会话壳本身不改网络，但它与本协议其余特权方法一样要求凭据 ——
+    /// 不再留一个任何本机进程都能调用的无授权入口。
     func dismissError() async {
-        if (try? await client.clearFailedSession()) == true {
+        let cleared = await authorized { [self] authorization in
+            try await client.clearFailedSession(authorization: authorization)
+        }
+        if cleared {
             status = .idle
         }
         await refresh()
