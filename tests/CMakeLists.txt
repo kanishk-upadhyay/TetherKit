@@ -21,6 +21,7 @@ add_executable(
   test_net_link.cc
   test_core_bridge.cc
   test_core_runtime.cc
+  test_usb_rx_policy.cc
   test_capi.cc
   test_route_supervisor.cc)
 
@@ -32,7 +33,8 @@ target_link_libraries(tetherkit_tests PRIVATE tetherkit_base doctest tk_capi)
 # src/capi 目录：capi_support.h 是实现内部头，不对外安装，但要能被测试直接覆盖。
 target_include_directories(tetherkit_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}"
                                                    "${PROJECT_SOURCE_DIR}/src/capi"
-                                                   "${PROJECT_SOURCE_DIR}/src/core")
+                                                   "${PROJECT_SOURCE_DIR}/src/core"
+                                                   "${PROJECT_SOURCE_DIR}/src/usb")
 
 # ------------------------------------------------------------------------------
 # CTest 注册
@@ -74,6 +76,7 @@ set(TETHERKIT_TEST_SUITES
     net.feth
     core.bridge
     core.runtime
+    usb.rx_policy
     capi.support
     capi.basics
     capi.log_ring

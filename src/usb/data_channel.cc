@@ -9,6 +9,8 @@
 #include "tetherkit/common/logging.h"
 #include "tetherkit/rndis/packet_codec.h"
 
+#include "rx_error_policy.h"
+
 namespace tetherkit::usb {
 namespace {
 
@@ -282,25 +284,32 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
     //  并清了 IN_FLIGHT 标志，且不持 itransfer->lock）。
     int rc = ::libusb_submit_transfer(slot.transfer);
     if (rc == LIBUSB_SUCCESS) {
+      rx_consecutive_errors_.store(0, std::memory_order_relaxed);
       return;  // 在飞计数保持不变：一进一出
     }
-    if (rc == LIBUSB_ERROR_PIPE) {
+    if (rc == LIBUSB_ERROR_PIPE || rc == LIBUSB_ERROR_NOT_FOUND ||
+        rc == LIBUSB_ERROR_OTHER) {
       // macOS IOKit 上部分端点错误以 TRANSFER_ERROR(status=1) 返回而非 STALL，
-      // 导致直接重提交返回 LIBUSB_ERROR_PIPE。先 ClearHalt 清管道阻塞再重试一次，
-      // 否则 RX 队列耗尽后即使连接保持「已连接」，下行也会永远停留在 0 Mbps。
+      // 且接口恢复窗口内 ep_to_pipeRef() 会短暂失败并返回 NOT_FOUND。
+      // 二者都可以先用 ClearHalt 清管道阻塞再重试一次 —— 直接判「设备拔了」
+      // 会把一次瞬时 RX 抖动升级成整条数据路径的拆除与重连风暴。
       if (const auto clear_status = device_->ClearHalt(device_->BulkInEndpoint());
           clear_status) {
         rc = ::libusb_submit_transfer(slot.transfer);
         if (rc == LIBUSB_SUCCESS) {
+          rx_consecutive_errors_.store(0, std::memory_order_relaxed);
           return;
         }
       } else {
         TETHERKIT_ERROR_TR(Msg::kUsbBulkInClearHaltFailed, clear_status.error().ToString());
       }
     }
-    if (rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_NOT_FOUND ||
-        rc == LIBUSB_ERROR_OTHER) {
-      if (!shutting_down_.load(std::memory_order_acquire)) {
+    if (!shutting_down_.load(std::memory_order_acquire)) {
+      const std::uint32_t failures =
+          rx_consecutive_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+      // 只有 NO_DEVICE 是硬信号；NOT_FOUND/OTHER 必须连续失败到阈值才算断开。
+      if (detail::ClassifyRxResubmitFailure(rc == LIBUSB_ERROR_NO_DEVICE, failures) ==
+          detail::RxResubmitOutcome::kDeclareDeviceGone) {
         device_gone_.store(true, std::memory_order_release);
       }
     }
@@ -308,10 +317,11 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
   }
 
   // 该传输就此退出飞行。通知可能正在等待归零的 Shutdown()。
+  //
+  // ⚠️ 这里**不能**因为「最后一个在飞传输回收」就宣布 device_gone_：
+  //    瞬时重提交失败会让池自然排空，而上层真正的断开信号来自 NO_DEVICE 与
+  //    控制通道的保活错误。在此升级会把可自愈的抖动变成一次完整重连。
   if (outstanding_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-    if (!shutting_down_.load(std::memory_order_acquire)) {
-      device_gone_.store(true, std::memory_order_release);
-    }
     const std::lock_guard<std::mutex> guard(drain_mutex_);
     drain_condition_.notify_all();
   }
