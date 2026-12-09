@@ -393,7 +393,11 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
           const std::lock_guard<std::mutex> guard(g_global_route_mutex);
           g_previous_global_router = std::string{*previous_router};
         }
-        return static_cast<bool>(PromoteToGlobalDefaultRoute(router));
+        if (!PromoteToGlobalDefaultRoute(router)) {
+          return false;
+        }
+        const auto verified = QueryCurrentDefaultRoute();
+        return verified.has_value() && verified->gateway == router;
       },
       std::chrono::milliseconds{2000},
       [](std::string_view interface_name) -> bool {
@@ -447,6 +451,11 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
 }
 
 [[nodiscard]] Status ApplyDhcp(std::string_view interface_name, bool set_default_route) {
+  GlobalRouteSupervisor().SetPaused(true);
+  // 若网卡上已有旧租约（例如重连换了 MAC），先 NONE 再 DHCP 才能拿到匹配新 MAC 的租约。
+  if (QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
+    static_cast<void>(RunTool(kIpconfigPath, {"set", std::string{interface_name}, "NONE"}));
+  }
   TETHERKIT_RETURN_IF_ERROR(
       RunOrFail(kIpconfigPath, {"set", std::string{interface_name}, "DHCP"},
                 Text(Msg::kCapiWhatStartDhcp)));

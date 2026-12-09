@@ -72,6 +72,7 @@ RouteSupervisor::RouteSupervisor(QueryRouteFn query_route, PromoteRouteFn promot
     : query_route_(std::move(query_route)),
       promote_route_(std::move(promote_route)),
       poll_interval_(poll_interval),
+      current_wait_interval_(poll_interval),
       is_interface_alive_(std::move(is_interface_alive)) {}
 
 RouteSupervisor::~RouteSupervisor() {
@@ -87,6 +88,8 @@ void RouteSupervisor::StartOrUpdate(std::string interface_name, std::string rout
     desired_router_ = std::move(router);
     ++target_generation_;
     paused_ = false;
+    current_wait_interval_ = poll_interval_;
+    consecutive_promote_failures_ = false;
     if (running_) {
       wake_requested_ = true;
       cv_.notify_all();
@@ -113,6 +116,8 @@ void RouteSupervisor::SetPaused(bool paused) {
   }
   paused_ = paused;
   if (!paused_ && running_) {
+    current_wait_interval_ = poll_interval_;
+    consecutive_promote_failures_ = false;
     wake_requested_ = true;
     cv_.notify_all();
   }
@@ -186,6 +191,9 @@ void RouteSupervisor::CheckOnce() {
   const RouteSupervisorDecision decision =
       EvaluateRouteSupervisorAction(interface_name, router, current);
   if (decision.action != RouteSupervisorAction::kPromote) {
+    const std::lock_guard<std::mutex> guard(mutex_);
+    current_wait_interval_ = poll_interval_;
+    consecutive_promote_failures_ = false;
     return;
   }
 
@@ -194,7 +202,24 @@ void RouteSupervisor::CheckOnce() {
           ? std::optional<std::string_view>{*decision.record_previous_router}
           : std::nullopt;
   if (promote_route_(router, previous)) {
+    {
+      const std::lock_guard<std::mutex> guard(mutex_);
+      current_wait_interval_ = poll_interval_;
+      consecutive_promote_failures_ = false;
+    }
     TETHERKIT_INFO("默认路由守护器已将全局默认路由重新切回 {} ({})", router, interface_name);
+  } else {
+    bool log_first_failure = false;
+    {
+      const std::lock_guard<std::mutex> guard(mutex_);
+      log_first_failure = !consecutive_promote_failures_;
+      consecutive_promote_failures_ = true;
+      current_wait_interval_ =
+          std::min(current_wait_interval_ * 2, std::chrono::milliseconds{30'000});
+    }
+    if (log_first_failure) {
+      TETHERKIT_WARN("默认路由守护器切回 {} ({}) 未生效，已退避重试", router, interface_name);
+    }
   }
 }
 
@@ -228,10 +253,14 @@ void RouteSupervisor::RunLoop() {
   while (true) {
     {
       std::unique_lock<std::mutex> lock(mutex_);
-      cv_.wait_for(lock, poll_interval_,
+      const auto wait_for_duration = current_wait_interval_;
+      cv_.wait_for(lock, wait_for_duration,
                    [this] { return stop_requested_ || wake_requested_; });
       if (stop_requested_) {
         break;
+      }
+      if (wake_requested_) {
+        current_wait_interval_ = poll_interval_;
       }
       wake_requested_ = false;
     }

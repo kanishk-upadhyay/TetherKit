@@ -293,14 +293,20 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
         TETHERKIT_ERROR_TR(Msg::kUsbBulkInClearHaltFailed, clear_status.error().ToString());
       }
     }
-    if (rc == LIBUSB_ERROR_NO_DEVICE) {
-      device_gone_.store(true, std::memory_order_release);
+    if (rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_NOT_FOUND ||
+        rc == LIBUSB_ERROR_OTHER) {
+      if (!shutting_down_.load(std::memory_order_acquire)) {
+        device_gone_.store(true, std::memory_order_release);
+      }
     }
     TETHERKIT_WARN_TR(Msg::kUsbBulkInResubmitFailed, ::libusb_error_name(rc));
   }
 
   // 该传输就此退出飞行。通知可能正在等待归零的 Shutdown()。
   if (outstanding_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    if (!shutting_down_.load(std::memory_order_acquire)) {
+      device_gone_.store(true, std::memory_order_release);
+    }
     const std::lock_guard<std::mutex> guard(drain_mutex_);
     drain_condition_.notify_all();
   }

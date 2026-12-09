@@ -77,7 +77,9 @@ class RouteSupervisor final {
   QueryRouteFn query_route_;
   PromoteRouteFn promote_route_;
   std::chrono::milliseconds poll_interval_;
+  std::chrono::milliseconds current_wait_interval_;
   IsInterfaceAliveFn is_interface_alive_;
+  bool consecutive_promote_failures_ = false;
 
   mutable std::mutex lifecycle_mutex_;
   mutable std::mutex mutex_;

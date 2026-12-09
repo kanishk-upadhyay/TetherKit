@@ -548,6 +548,11 @@ Status StateMachine::Poll() {
   auto exchange = Transact(std::span<const std::byte>{request_buffer_.data(), written},
                             MessageType::kKeepAliveComplete);
   if (!exchange) {
+    // LIBUSB_ERROR_NO_DEVICE(-4) / LIBUSB_ERROR_NOT_FOUND(-5)：设备已拔出，无需等满 3 次保活。
+    if (exchange.error().Domain() == ErrorDomain::kLibUsb &&
+        (exchange.error().Code() == -4 || exchange.error().Code() == -5)) {
+      return std::unexpected(std::move(exchange).error());
+    }
     ++consecutive_keepalive_failures_;
     TETHERKIT_WARN_TR(Msg::kRndisKeepAliveFailed, consecutive_keepalive_failures_,
                       config_.keepalive_failure_threshold, exchange.error().ToString());

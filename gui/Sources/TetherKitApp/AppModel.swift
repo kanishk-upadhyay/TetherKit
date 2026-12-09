@@ -187,6 +187,7 @@ final class AppModel {
     private var autoApplyAttempts = 0
     private var isAutoApplying = false
     private var suppressAutoApplyForCurrentSession = false
+    private var needsReapplyAfterReconnect = false
     private var autoApplyEpoch = 0
     private var isRefreshing = false
     private var helperLanguageSynced = false
@@ -402,7 +403,7 @@ final class AppModel {
            cachedAuthorization != nil,
            status.runState == .running,
            !status.systemInterface.isEmpty,
-           !networkState.hasAddress,
+           (!networkState.hasAddress || needsReapplyAfterReconnect),
            !isBusy {
             isAutoApplying = true
             autoApplyAttempts += 1
@@ -411,11 +412,14 @@ final class AppModel {
                 defer { isAutoApplying = false }
                 let succeeded = await applyNetworkConfiguration(isAutomatic: true)
                 guard epoch == self.autoApplyEpoch else { return }
-                if !succeeded {
+                if succeeded {
+                    needsReapplyAfterReconnect = false
+                } else {
                     suppressAutoApplyForCurrentSession = true
-                } else if !networkState.hasAddress,
-                          autoApplyAttempts < Self.maxAutoApplyAttempts,
-                          !suppressAutoApplyForCurrentSession {
+                }
+                if succeeded, !networkState.hasAddress,
+                   autoApplyAttempts < Self.maxAutoApplyAttempts,
+                   !suppressAutoApplyForCurrentSession {
                     // 若 DHCP 服务端响应较慢，等待 2 秒后允许再试一次（最多共 2 次）
                     try? await Task.sleep(for: .seconds(2))
                 }
@@ -438,10 +442,15 @@ final class AppModel {
             sessionStartedAt = nil
         }
 
-        if (fresh.runState != .running && fresh.runState != .reconnecting) ||
-            (previousStatus?.runState == .reconnecting && fresh.runState == .running) {
+        if fresh.runState != .running && fresh.runState != .reconnecting {
             autoApplyAttempts = 0
             suppressAutoApplyForCurrentSession = false
+            needsReapplyAfterReconnect = false
+            autoApplyEpoch &+= 1
+        } else if previousStatus?.runState == .reconnecting && fresh.runState == .running {
+            autoApplyAttempts = 0
+            suppressAutoApplyForCurrentSession = false
+            needsReapplyAfterReconnect = true
             autoApplyEpoch &+= 1
         }
 
