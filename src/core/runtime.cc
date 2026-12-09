@@ -11,6 +11,8 @@
 #include "tetherkit/common/scheduling.h"
 #include "tetherkit/common/time.h"
 
+#include "reconnect_policy.h"
+
 namespace tetherkit::core {
 
 std::string_view RunStateName(RunState state) noexcept {
@@ -302,11 +304,15 @@ void Runtime::RunControlLoop() {
     if (bridge_ != nullptr && bridge_->DeviceGone()) {
       HandleDeviceLost();
       // HandleDeviceLost 要么把状态迁回 kRunning（重连成功），要么记了致命错误
-      // 并转 kFailed（重连用尽）。
+      // 并转 kFailed（重连用尽），要么在重连等待期间被用户按下「断开」而提前
+      // 返回（此时 bridge_ / state_machine_ 仍是 nullptr）。
       //   - 重连成功：继续本轮循环，新的 bridge_ / state_machine_ 正常工作；
       //   - 重连失败：fatal_error_ 已置位，下一次循环条件检查会退出，然后
-      //     RunControlThread 走 Teardown()、SetRunState(kFailed)。
-      if (fatal_error_.load(std::memory_order_acquire)) {
+      //     RunControlThread 走 Teardown()、SetRunState(kFailed)；
+      //   - 用户停止：不能在这里解引用 bridge_，直接退出走 Teardown()。
+      if (!detail::CanContinueAfterDeviceLost(fatal_error_.load(std::memory_order_acquire),
+                                              stop_requested_.load(std::memory_order_acquire),
+                                              bridge_ != nullptr, state_machine_ != nullptr)) {
         break;
       }
       // 重连成功后桥接层是新对象，计数器清零；把统计基线重设到当前，
@@ -329,7 +335,9 @@ void Runtime::RunControlLoop() {
       if (is_usb_disconnect) {
         TETHERKIT_WARN("控制通道检测到设备断开（{}），进入自动重连", err.ToString());
         HandleDeviceLost();
-        if (fatal_error_.load(std::memory_order_acquire)) {
+        if (!detail::CanContinueAfterDeviceLost(fatal_error_.load(std::memory_order_acquire),
+                                                stop_requested_.load(std::memory_order_acquire),
+                                                bridge_ != nullptr, state_machine_ != nullptr)) {
           break;
         }
         previous = bridge_->Snapshot();
