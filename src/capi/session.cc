@@ -151,6 +151,11 @@ class EventRing final : public tetherkit::core::RuntimeEventSink {
   result.bpf.kernel_buffer_bytes =
       OrDefault(config.bpf_buffer_kib * 1024, defaults.bpf.kernel_buffer_bytes);
 
+  // 重连长时间不成功时，先把默认路由还给其它网络，避免流量黑洞。
+  result.on_reconnect_grace_expired = [] {
+    tetherkit::capi::RestoreGlobalDefaultRoute();
+  };
+
   result.event_sink = &sink;
   return result;
 }

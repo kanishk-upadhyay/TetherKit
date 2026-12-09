@@ -27,7 +27,9 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -158,6 +160,16 @@ struct RuntimeConfig {
 
   /// 统计报告周期（毫秒）；0 表示不报告。
   std::uint32_t stats_interval_millis = 5'000;
+
+  /// 自动重连等待超过此时长后，调用 `on_reconnect_grace_expired`。
+  ///
+  /// 设备迟迟不回来时继续把默认路由指向已经断开的 feth，会让所有流量黑洞
+  /// 到重连耗尽为止（最长约 5 分钟）。到期先把路由还给其它网络，重连成功
+  /// 后守护器/网络配置会再把它提升回来。
+  std::chrono::milliseconds reconnect_route_grace = std::chrono::seconds{15};
+
+  /// 重连宽限期到期时调用（控制线程）。为空表示不处理。
+  std::function<void()> on_reconnect_grace_expired;
 
   /// 事件汇。为 nullptr 表示不需要事件通报（命令行就不需要，它看日志）。
   ///

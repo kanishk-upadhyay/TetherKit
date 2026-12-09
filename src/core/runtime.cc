@@ -466,10 +466,26 @@ void Runtime::HandleDeviceLost() {
   // 停止数据路径，但保留 feth 网卡与 BPF —— 不拆 feth、不删路由。
   StopDataPathKeepFeth();
 
+  const auto reconnect_started = std::chrono::steady_clock::now();
+  bool grace_released = false;
+
   for (std::uint32_t attempt = 1; attempt <= kMaxAttempts; ++attempt) {
     if (stop_requested_.load(std::memory_order_acquire) ||
         fatal_error_.load(std::memory_order_acquire)) {
       break;
+    }
+
+    // 宽限期一到，先把默认路由还给其它网络：设备若一直不回来，用户不该在
+    // 接下来的几分钟里完全无法上网。重连成功后守护器会重新提升。
+    if (!grace_released && config_.on_reconnect_grace_expired &&
+        std::chrono::steady_clock::now() - reconnect_started >=
+            config_.reconnect_route_grace) {
+      grace_released = true;
+      TETHERKIT_WARN("重连已等待 {} 秒，先恢复其它网络的默认路由",
+                     std::chrono::duration_cast<std::chrono::seconds>(
+                         config_.reconnect_route_grace)
+                         .count());
+      config_.on_reconnect_grace_expired();
     }
 
     TETHERKIT_INFO_TR(Msg::kCoreReconnectAttempt, attempt, kMaxAttempts);

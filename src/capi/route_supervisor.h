@@ -98,4 +98,9 @@ class RouteSupervisor final {
 void SetGlobalRouteSupervisorPaused(bool paused);
 void StopGlobalRouteSupervisor();
 
+/// 重连宽限期到期时把全局默认路由还给其它网络（恢复记录的上一跳网关，
+/// 或删除 TetherKit 写入的默认路由）。不停止守护器 —— 重连成功后它仍会
+/// 重新提升。
+void RestoreGlobalDefaultRoute();
+
 }  // namespace tetherkit::capi

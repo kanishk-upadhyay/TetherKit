@@ -841,4 +841,8 @@ void StopGlobalRouteSupervisor() {
   }
 }
 
+void RestoreGlobalDefaultRoute() {
+  ClearGlobalDefaultRoute({});
+}
+
 }  // namespace tetherkit::capi
