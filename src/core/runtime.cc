@@ -199,21 +199,30 @@ Status Runtime::RunStartSequence() {
     feth_pair_ = std::make_unique<net::FethPair>(std::move(pair));
   } else if (feth_pair_ != nullptr) {
     // 重连时保留 feth 网卡和路由，但需要把设备新协商的 MTU 与 MAC 同步到已有网卡。
-    if (const auto current_mtu = feth_pair_->SystemSide().QueryMtu();
-        current_mtu.has_value() && *current_mtu != parameters.mtu) {
+    if (const auto sys_mtu = feth_pair_->SystemSide().QueryMtu();
+        sys_mtu.has_value() && *sys_mtu != parameters.mtu) {
       if (const auto status = feth_pair_->SystemSide().SetMtu(parameters.mtu); !status) {
-        TETHERKIT_WARN("重连同步系统侧 MTU（{} -> {}）失败：{}", *current_mtu, parameters.mtu,
+        TETHERKIT_WARN("重连同步系统侧 MTU（{} -> {}）失败：{}", *sys_mtu, parameters.mtu,
                        status.error().ToString());
       }
+    }
+    if (const auto drv_mtu = feth_pair_->DriverSide().QueryMtu();
+        drv_mtu.has_value() && *drv_mtu != parameters.mtu) {
       if (const auto status = feth_pair_->DriverSide().SetMtu(parameters.mtu); !status) {
-        TETHERKIT_WARN("重连同步驱动侧 MTU（{} -> {}）失败：{}", *current_mtu, parameters.mtu,
+        TETHERKIT_WARN("重连同步驱动侧 MTU（{} -> {}）失败：{}", *drv_mtu, parameters.mtu,
                        status.error().ToString());
       }
     }
 
     if (config_.adopt_device_mac && info.has_permanent_address) {
       const auto current_mac = feth_pair_->SystemSide().QueryMacAddress();
-      if (current_mac.has_value() && *current_mac != info.permanent_address) {
+      const auto driver_mac = feth_pair_->DriverSide().QueryMacAddress();
+      const bool collides_with_driver =
+          driver_mac.has_value() && *driver_mac == info.permanent_address;
+      if (collides_with_driver) {
+        TETHERKIT_WARN("设备 MAC（{}）与驱动侧 feth 冲突，跳过同步",
+                       net::FormatMac(info.permanent_address).data());
+      } else if (current_mac.has_value() && *current_mac != info.permanent_address) {
         TETHERKIT_WARN("设备 MAC 已变（{} -> {}），正在同步更新 feth 系统侧 MAC",
                        net::FormatMac(*current_mac).data(),
                        net::FormatMac(info.permanent_address).data());
@@ -315,8 +324,8 @@ void Runtime::RunControlLoop() {
       const bool is_usb_disconnect =
           (bridge_ != nullptr && bridge_->DeviceGone()) ||
           (err.Domain() == ErrorDomain::kLibUsb &&
-           (err.Code() == LIBUSB_ERROR_NO_DEVICE || err.Code() == LIBUSB_ERROR_IO ||
-            err.Code() == LIBUSB_ERROR_PIPE));
+           (err.Code() == LIBUSB_ERROR_NO_DEVICE || err.Code() == LIBUSB_ERROR_NOT_FOUND ||
+            err.Code() == LIBUSB_ERROR_IO || err.Code() == LIBUSB_ERROR_PIPE));
       if (is_usb_disconnect) {
         TETHERKIT_WARN("控制通道检测到设备断开（{}），进入自动重连", err.ToString());
         HandleDeviceLost();
@@ -459,6 +468,10 @@ void Runtime::HandleDeviceLost() {
 /// ReadFrames() 永远返回空批次，同一个 BpfLink 对象无法恢复。因此重连时
 /// 一并关闭旧 BPF 描述符，重连时在 feth1 上重新打开一个新的。
 void Runtime::StopDataPathKeepFeth() {
+  {
+    const std::lock_guard<std::mutex> guard(snapshot_mutex_);
+    snapshot_.link_up = false;
+  }
   if (bridge_ != nullptr) {
     bridge_->Stop();
     bridge_.reset();

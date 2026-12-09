@@ -48,9 +48,23 @@ final class HelperClient {
     private final class ContinuationGuard<T>: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<T, Error>?
+        private var timeoutWork: DispatchWorkItem?
 
         init(_ continuation: CheckedContinuation<T, Error>) {
             self.continuation = continuation
+        }
+
+        func attachTimeout(_ work: DispatchWorkItem) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if continuation == nil {
+                    return true
+                }
+                timeoutWork = work
+                return false
+            }
+            if shouldCancel {
+                work.cancel()
+            }
         }
 
         func resume(returning value: T) {
@@ -63,7 +77,11 @@ final class HelperClient {
 
         private func take() -> CheckedContinuation<T, Error>? {
             lock.withLock {
-                defer { continuation = nil }
+                defer {
+                    continuation = nil
+                    timeoutWork?.cancel()
+                    timeoutWork = nil
+                }
                 return continuation
             }
         }
@@ -109,17 +127,15 @@ final class HelperClient {
             let timeoutWork = DispatchWorkItem {
                 guarded.resume(throwing: Failure.unreachable("Helper request timed out"))
             }
-            defer { timeoutWork.cancel() }
+            guarded.attachTimeout(timeoutWork)
             DispatchQueue.global(qos: .utility).asyncAfter(
                 deadline: .now() + HelperConstants.requestTimeout,
                 execute: timeoutWork
             )
             let proxy = connection().remoteObjectProxyWithErrorHandler { error in
-                timeoutWork.cancel()
                 guarded.resume(throwing: Failure.unreachable(error.localizedDescription))
             }
             guard let typed = proxy as? TetherKitHelperProtocol else {
-                timeoutWork.cancel()
                 guarded.resume(throwing: Failure.malformedResponse)
                 return
             }

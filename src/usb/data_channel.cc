@@ -236,8 +236,13 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
       break;
 
     case LIBUSB_TRANSFER_CANCELLED:
-      // 停机路径。**不要** resubmit。
-      should_resubmit = false;
+      // 只有停机或设备已断开时才停止重提交；macOS 上 ClearHalt 会顺带取消同一
+      // 管道上的其余在飞传输（LIBUSB_TRANSFER_CANCELLED），若直接丢弃会把 16 槽
+      // 接收池瞬间耗尽导致 RX 永远卡在 0 Mbps。
+      if (shutting_down_.load(std::memory_order_acquire) ||
+          device_gone_.load(std::memory_order_acquire)) {
+        should_resubmit = false;
+      }
       break;
 
     case LIBUSB_TRANSFER_NO_DEVICE:
@@ -406,6 +411,12 @@ Result<SendOutcome> UsbDataChannel::SendFrames(std::span<const FrameView> frames
         rc = ::libusb_submit_transfer(slot.transfer);
       } else {
         TETHERKIT_WARN("Bulk OUT ClearHalt 失败：{}", clear_status.error().ToString());
+        if (clear_status.error().Domain() == ErrorDomain::kLibUsb &&
+            (clear_status.error().Code() == LIBUSB_ERROR_NO_DEVICE ||
+             clear_status.error().Code() == LIBUSB_ERROR_NOT_FOUND ||
+             clear_status.error().Code() == LIBUSB_ERROR_OTHER)) {
+          device_gone_.store(true, std::memory_order_release);
+        }
         if (!tx_free_slots_->TryPush(slot_index)) {
           TETHERKIT_ERROR_TR(Msg::kUsbReturnTxSlotFailed, slot_index);
         }
@@ -418,7 +429,8 @@ Result<SendOutcome> UsbDataChannel::SendFrames(std::span<const FrameView> frames
       if (!tx_free_slots_->TryPush(slot_index)) {
         TETHERKIT_ERROR_TR(Msg::kUsbReturnTxSlotFailed, slot_index);
       }
-      if (rc == LIBUSB_ERROR_NO_DEVICE) {
+      if (rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_NOT_FOUND ||
+          rc == LIBUSB_ERROR_OTHER) {
         device_gone_.store(true, std::memory_order_release);
       }
       async_send_errors_.fetch_add(1, std::memory_order_relaxed);

@@ -26,6 +26,9 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     /// 读取会往握手中的控制端点再插一笔传输。
     private var sessionStarting = false
     private var shuttingDown = false
+    private var lastAppliedNetwork: (interface: String, configuration: NetworkConfiguration)?
+    private var sawReconnecting = false
+    private var reconnectReapplyInFlight = false
     /// 尚未被 App 取走的提示。
     private var pendingNotices: [String] = []
 
@@ -64,6 +67,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
 
     func sessionStatus(reply: @escaping (Data?, String?) -> Void) {
         let status = withState { $0?.status() } ?? .idle
+        handleReconnectAutoReapplyIfNeeded(for: status)
         // 顺带把会话事件收进提示队列 —— 状态轮询本来就是每个刷新周期一次，
         // 搭车过来不用多一次 XPC 往返。
         if let notices = withState({ $0?.drainNotices() }), !notices.isEmpty {
@@ -119,7 +123,12 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                 return
             }
             existing.stop()
-            self.stateLock.withLock { self.session = nil }
+            self.stateLock.withLock {
+                self.session = nil
+                self.lastAppliedNetwork = nil
+                self.sawReconnecting = false
+                self.reconnectReapplyInFlight = false
+            }
             reply(true)
         }
     }
@@ -194,7 +203,12 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
             // 先把 session 从状态里摘出来再停：停机要 join 控制线程、可能耗时
             // 数百毫秒，期间不该继续对外声称「会话在运行」。
             let session = self.stateLock.withLock { () -> TetherKitSession? in
-                defer { self.session = nil }
+                defer {
+                    self.session = nil
+                    self.lastAppliedNetwork = nil
+                    self.sawReconnecting = false
+                    self.reconnectReapplyInFlight = false
+                }
                 return self.session
             }
             if let iface = session?.systemInterface, !iface.isEmpty {
@@ -231,14 +245,22 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                 return
             }
             do {
+                writeToStandardError("applyNetwork: \(configuration.mode.rawValue) on \(interface) (defaultRoute=\(configuration.setDefaultRoute))")
                 try NetworkConfigurator.apply(configuration, to: interface)
                 if !self.isActiveSessionInterface(interface, allowStarting: false) {
                     try? NetworkConfigurator.clear(interface: interface)
                 } else {
+                    self.stateLock.withLock {
+                        self.lastAppliedNetwork = configuration.mode == .none
+                            ? nil
+                            : (interface: interface, configuration: configuration)
+                    }
                     self.appendNotices([L(.helperNetworkApplied, configuration.mode.displayName)])
+                    writeToStandardError("applyNetwork: succeeded on \(interface)")
                 }
                 reply(nil, false)
             } catch {
+                writeToStandardError("applyNetwork: failed on \(interface): \(error.localizedDescription)")
                 reply(error.localizedDescription, false)
             }
         }
@@ -255,7 +277,12 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
         stateLock.withLock { shuttingDown = true }
         lifecycleQueue.sync {
             let session = stateLock.withLock { () -> TetherKitSession? in
-                defer { self.session = nil }
+                defer {
+                    self.session = nil
+                    self.lastAppliedNetwork = nil
+                    self.sawReconnecting = false
+                    self.reconnectReapplyInFlight = false
+                }
                 return self.session
             }
             if let iface = session?.systemInterface, !iface.isEmpty {
@@ -266,6 +293,50 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     }
 
     // MARK: - 内部工具
+
+    /// 当会话从重连恢复到运行态时，在 helper 侧直接按上次成功的配置续租 DHCP/恢复路由，
+    /// 不依赖 GUI 轮询窗口或缓存授权令牌。
+    private func handleReconnectAutoReapplyIfNeeded(for status: SessionStatus) {
+        let pending: (interface: String, configuration: NetworkConfiguration)? = stateLock.withLock {
+            switch status.runState {
+            case .reconnecting:
+                sawReconnecting = true
+                return nil
+            case .running:
+                guard sawReconnecting else { return nil }
+                sawReconnecting = false
+                guard !reconnectReapplyInFlight,
+                      let saved = lastAppliedNetwork,
+                      saved.interface == status.systemInterface else {
+                    return nil
+                }
+                reconnectReapplyInFlight = true
+                return saved
+            case .idle, .stopped, .failed, .starting, .stopping:
+                if status.runState != .starting && status.runState != .stopping {
+                    sawReconnecting = false
+                }
+                return nil
+            }
+        }
+        guard let pending else { return }
+
+        networkQueue.async { [weak self] in
+            guard let self else { return }
+            defer { self.stateLock.withLock { self.reconnectReapplyInFlight = false } }
+            guard self.isActiveSessionInterface(pending.interface, allowStarting: false) else {
+                return
+            }
+            do {
+                writeToStandardError("reconnect reapply: \(pending.configuration.mode.rawValue) on \(pending.interface)")
+                try NetworkConfigurator.apply(pending.configuration, to: pending.interface)
+                self.appendNotices([L(.helperNetworkApplied, pending.configuration.mode.displayName)])
+                writeToStandardError("reconnect reapply: succeeded on \(pending.interface)")
+            } catch {
+                writeToStandardError("reconnect reapply: failed on \(pending.interface): \(error.localizedDescription)")
+            }
+        }
+    }
 
     /// 校验目标网卡名称是否就是当前活动会话创建的 feth 网卡。
     /// 防止本机其他进程借 helper 的 root 权限查询或修改 en0 等系统网卡。

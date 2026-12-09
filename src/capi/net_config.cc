@@ -292,18 +292,6 @@ void TryPublishDns(SCDynamicStoreRef store, std::string_view service_id,
   }
 }
 
-/// 等 DHCP 拿到租约。超时返回 false。
-[[nodiscard]] bool WaitForLease(std::string_view interface_name) {
-  const auto deadline = std::chrono::steady_clock::now() + kDhcpLeaseTimeout;
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
-      return true;
-    }
-    std::this_thread::sleep_for(kDhcpPollInterval);
-  }
-  return QueryAddress(interface_name, SIOCGIFADDR).has_value();
-}
-
 /// 装一条**绑定到本接口**的默认路由。
 ///
 /// scoped 路由（RTF_IFSCOPE）是 macOS 支持的每接口独立默认路由：绑定到该接口的
@@ -397,7 +385,8 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
           return false;
         }
         const auto verified = QueryCurrentDefaultRoute();
-        return verified.has_value() && verified->gateway == router;
+        return verified.has_value() && verified->gateway == router &&
+               (verified->interface.empty() || verified->interface.starts_with("feth"));
       },
       std::chrono::milliseconds{2000},
       [](std::string_view interface_name) -> bool {
@@ -451,7 +440,20 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
 }
 
 [[nodiscard]] Status ApplyDhcp(std::string_view interface_name, bool set_default_route) {
-  GlobalRouteSupervisor().SetPaused(true);
+  TETHERKIT_INFO("正在为 {} 配置 DHCP（set_default_route={}）", interface_name, set_default_route);
+  const bool was_supervising = GlobalRouteSupervisor().IsRunning();
+  if (was_supervising) {
+    GlobalRouteSupervisor().SetPaused(true);
+  }
+  struct ResumeSupervisorOnExit {
+    bool active;
+    ~ResumeSupervisorOnExit() {
+      if (active) {
+        GlobalRouteSupervisor().SetPaused(false);
+      }
+    }
+  } resume_guard{was_supervising};
+
   // 若网卡上已有旧租约（例如重连换了 MAC），先 NONE 再 DHCP 才能拿到匹配新 MAC 的租约。
   if (QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
     static_cast<void>(RunTool(kIpconfigPath, {"set", std::string{interface_name}, "NONE"}));
@@ -460,23 +462,45 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
       RunOrFail(kIpconfigPath, {"set", std::string{interface_name}, "DHCP"},
                 Text(Msg::kCapiWhatStartDhcp)));
 
-  // 等租约。IPConfiguration 会自动完成四件事：拿租约、配 scoped DNS、
-  // 装 scoped 默认路由、把服务发布到动态存储 —— 我们什么都不用做。
-  if (!WaitForLease(interface_name)) {
+  // 等租约：若需要设默认路由，同时等待 router 选项就绪，避免刚拿到 IP 还没写
+  // router 时提前退出。
+  const auto deadline = std::chrono::steady_clock::now() + kDhcpLeaseTimeout;
+  std::optional<std::string> router;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
+      if (!set_default_route) {
+        break;
+      }
+      router = QueryDhcpRouter(interface_name);
+      if (router.has_value()) {
+        break;
+      }
+    }
+    std::this_thread::sleep_for(kDhcpPollInterval);
+  }
+  if (!QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
+    TETHERKIT_WARN("DHCP 获取 {} 地址超时（{} 秒）", interface_name, kDhcpLeaseTimeout.count());
     return std::unexpected(Error::Generic(Tr(Msg::kCapiDhcpTimeout, kDhcpLeaseTimeout.count())));
   }
 
   if (!set_default_route) {
+    resume_guard.active = false;
     GlobalRouteSupervisor().Stop();
     ClearGlobalDefaultRoute(interface_name);
+    TETHERKIT_INFO("已为 {} 应用 DHCP（不接管默认路由）", interface_name);
     return tetherkit::Ok();
   }
-  const std::optional<std::string> router = QueryDhcpRouter(interface_name);
   if (!router.has_value()) {
+    router = QueryDhcpRouter(interface_name);
+  }
+  if (!router.has_value()) {
+    TETHERKIT_WARN("DHCP 已为 {} 分配 IP，但未收到网关地址", interface_name);
     return std::unexpected(Error::Generic(Tr(Msg::kCapiDhcpNoRouter)));
   }
   TETHERKIT_RETURN_IF_ERROR(PromoteToGlobalDefaultRoute(*router));
+  resume_guard.active = false;
   GlobalRouteSupervisor().StartOrUpdate(std::string{interface_name}, *router);
+  TETHERKIT_INFO("已为 {} 应用 DHCP 并设置全局默认路由 -> {}", interface_name, *router);
   return tetherkit::Ok();
 }
 
