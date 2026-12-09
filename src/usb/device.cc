@@ -342,6 +342,8 @@ Device::~Device() {
 }
 
 Status Device::ResolveEndpoints(const ::libusb_config_descriptor& config) {
+  std::uint8_t data_alt_setting = 0;
+  std::uint8_t control_alt_setting = 0;
   for (std::uint8_t i = 0; i < config.bNumInterfaces; ++i) {
     const ::libusb_interface& interface = config.interface[i];
     for (int alt = 0; alt < interface.num_altsetting; ++alt) {
@@ -363,8 +365,10 @@ Status Device::ResolveEndpoints(const ::libusb_config_descriptor& config) {
           if (is_in && bulk_in_endpoint_ == 0) {
             bulk_in_endpoint_ = endpoint.bEndpointAddress;
             bulk_max_packet_size_ = endpoint.wMaxPacketSize;
+            data_alt_setting = descriptor.bAlternateSetting;
           } else if (!is_in && bulk_out_endpoint_ == 0) {
             bulk_out_endpoint_ = endpoint.bEndpointAddress;
+            data_alt_setting = descriptor.bAlternateSetting;
             if (bulk_max_packet_size_ == 0) {
               bulk_max_packet_size_ = endpoint.wMaxPacketSize;
             }
@@ -373,6 +377,7 @@ Status Device::ResolveEndpoints(const ::libusb_config_descriptor& config) {
                    interrupt_in_endpoint_ == 0) {
           interrupt_in_endpoint_ = endpoint.bEndpointAddress;
           interrupt_max_packet_size_ = endpoint.wMaxPacketSize;
+          control_alt_setting = descriptor.bAlternateSetting;
         }
       }
     }
@@ -385,6 +390,20 @@ Status Device::ResolveEndpoints(const ::libusb_config_descriptor& config) {
   }
   if (bulk_max_packet_size_ == 0) {
     return std::unexpected(Error::Generic(Tr(Msg::kUsbBulkMaxPacketSizeZero)));
+  }
+  if (control_alt_setting != 0) {
+    const int rc = ::libusb_set_interface_alt_setting(handle_, candidate_.control_interface,
+                                                      control_alt_setting);
+    if (rc != LIBUSB_SUCCESS) {
+      return std::unexpected(Error::FromLibUsb(rc, "设置控制接口 alternate setting 失败"));
+    }
+  }
+  if (data_alt_setting != 0) {
+    const int rc = ::libusb_set_interface_alt_setting(handle_, candidate_.data_interface,
+                                                      data_alt_setting);
+    if (rc != LIBUSB_SUCCESS) {
+      return std::unexpected(Error::FromLibUsb(rc, "设置数据接口 alternate setting 失败"));
+    }
   }
   // 中断端点缺失是合法的：Linux 的 host 驱动干脆完全忽略它，改为轮询控制端点。
   return Ok();
