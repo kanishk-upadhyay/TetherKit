@@ -193,14 +193,17 @@ void Bridge::RunReceiveInjector() noexcept {
         // 写失败不退出线程 —— 可能只是接口暂时 down。批量会话照常释放槽位
         // （帧已经没法送出去了，留着只会堵住队列）。
       } else {
-        if (result->frames_skipped != 0) {
-          counters_.rx.AddDroppedOversize(result->frames_skipped);
-        }
         const auto written = result->frames_written;
-        if (written < rx_batch_.size()) {
+        const auto skipped = result->frames_skipped;
+        if (skipped != 0) {
+          // 长度非法的帧被链路跳过。它们已经算进 RX 的「已接收」里（数据通道
+          // 在入队时计数），所以这里只记一次 oversize，不能再算进 dropped_full。
+          counters_.rx.AddDroppedOversize(skipped);
+        }
+        if (written + skipped < rx_batch_.size()) {
           // 链路没吃下整批（内核发送队列满）。剩下的帧已经从队列里取出来了，
           // 只能丢弃并计数 —— 这是真实的丢包，必须让运维看得见。
-          counters_.rx.AddDroppedFull(rx_batch_.size() - written);
+          counters_.rx.AddDroppedFull(rx_batch_.size() - written - skipped);
         }
         // 注意：内核侧的 bs_drop 是**读**方向的统计，由 TX 抽取线程从
         // ReadFrames 的结果里更新，这里不碰它。

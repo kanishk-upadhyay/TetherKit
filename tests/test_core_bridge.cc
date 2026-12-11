@@ -221,6 +221,28 @@ TEST_CASE("RX 队列满时丢弃并计数，不阻塞生产者") {
   bridge.Stop();
 }
 
+TEST_CASE("RX 统计：链路跳过的超长帧只记一次 oversize，不再计入 full") {
+  // 旧实现把 frames_skipped 同时算进 dropped_oversize 和
+  // dropped_full（`size - written` 里也包含它们）。一帧坏数据报两次丢弃，
+  // 运维看到的丢弃率因此偏高，且两个分类的账对不上。
+  MockDataChannel channel;
+  LoopbackLink link(LoopbackConfig{.max_frame_bytes = 900, .sent_capacity = 64});
+  Bridge bridge(channel, link, TestConfig());
+  REQUIRE(bridge.Start().has_value());
+
+  constexpr std::uint32_t kCount = 4;
+  CHECK(channel.InjectFromDevice(MakeFrames(kCount, 1000)) == kCount);
+
+  REQUIRE(WaitFor([&] { return bridge.Snapshot().rx.dropped_oversize >= kCount; }));
+  const BridgeStats stats = bridge.Snapshot();
+  CHECK(stats.rx.dropped_oversize == kCount);
+  CHECK(stats.rx.dropped_full == 0);
+  CHECK(stats.rx.frames == kCount);  // 入队时已计数
+  CHECK(link.TotalSentFrames() == 0);
+
+  bridge.Stop();
+}
+
 TEST_CASE("TX 背压：传输池占满时等待而不丢弃，容量恢复后全部送达") {
   // 这是真机丢帧根因的回归测试：旧实现在 SendFrames 返回 0 时立即丢弃批次
   // 剩余帧（bridge.cc 曾有一条「等待会变成不可见的内核丢包」的错误论证），
