@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstring>
 #include <format>
+#include <optional>
+#include <string>
 #include <thread>
 
 #include "tetherkit/common/byte_order.h"
@@ -173,18 +175,17 @@ Result<std::vector<DeviceCandidate>> FindRndisDevices(const Context& context,
     if (filter.product_id != 0 && device_descriptor.idProduct != filter.product_id) {
       continue;
     }
-    // 序列号需要打开设备才能读；先按 VID:PID 缩小范围，避免为无关设备做无用打开。
-    const std::string serial = ReadSerialNumber(device, device_descriptor);
-    if (!detail::MatchesDeviceFilter(device_descriptor.idVendor, device_descriptor.idProduct,
-                                     serial, filter.vendor_id, filter.product_id,
-                                     filter.serial)) {
-      continue;
-    }
+    // 序列号要打开设备才能读，开销是一次 open + 字符串描述符往返。枚举会被
+    // GUI 周期性地整表轮询，所以先用便宜的 VID:PID、总线地址、接口签名缩小范围，
+    // 确认是 RNDIS 候选之后才打开读序列号 —— 键盘/鼠标/集线器这些设备一次
+    // 都不会被打开。
     const std::uint8_t bus = ::libusb_get_bus_number(device);
     const std::uint8_t address = ::libusb_get_device_address(device);
     if (filter.bus_number != 0 && (bus != filter.bus_number || address != filter.device_address)) {
       continue;
     }
+
+    std::optional<std::string> serial;  // 每台设备最多读一次。
 
     // 逐个配置找 RNDIS 通信接口。多数设备只有一个配置，但也有例外。
     for (std::uint8_t config_index = 0; config_index < device_descriptor.bNumConfigurations;
@@ -211,12 +212,27 @@ Result<std::vector<DeviceCandidate>> FindRndisDevices(const Context& context,
             continue;
           }
 
+          // 序列号要打开设备才能读（一次 open + 字符串描述符往返），只对已经
+          // 确认是 RNDIS 候选的设备做一次。重连时 filter.serial 非空，读到的
+          // 序列号对不上就整台跳过 —— 同型号的两台设备不能接错。
+          if (!serial.has_value()) {
+            serial = ReadSerialNumber(device, device_descriptor);
+            if (!detail::MatchesDeviceFilter(device_descriptor.idVendor,
+                                             device_descriptor.idProduct, *serial,
+                                             filter.vendor_id, filter.product_id,
+                                             filter.serial)) {
+              TETHERKIT_DEBUG_TR(Msg::kUsbSkippedSerialMismatch, device_descriptor.idVendor,
+                                 device_descriptor.idProduct, bus, address);
+              goto next_device;
+            }
+          }
+
           DeviceCandidate candidate;
           candidate.vendor_id = device_descriptor.idVendor;
           candidate.product_id = device_descriptor.idProduct;
           candidate.bus_number = bus;
           candidate.device_address = address;
-          candidate.serial = serial;
+          candidate.serial = *serial;
           candidate.control_interface = descriptor.bInterfaceNumber;
           candidate.signature = signature;
 

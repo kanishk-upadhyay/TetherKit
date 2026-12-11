@@ -404,6 +404,10 @@ TETHERKIT_MESSAGE(kUsbNoPairedDataInterface,
                   "{} 的接口 {} 是 RNDIS 通信接口，但找不到配对的数据接口，跳过",
                   "interface {1} of {0} is an RNDIS control interface but has no matching data "
                   "interface; skipping it")
+TETHERKIT_MESSAGE(kUsbSkippedSerialMismatch,
+                  "{:04x}:{:04x}（总线 {} 地址 {}）是 RNDIS 候选，但序列号与重连目标不一致，跳过",
+                  "{:04x}:{:04x} (bus {} address {}) is an RNDIS candidate but its serial number "
+                  "does not match the reconnect target; skipping it")
 TETHERKIT_MESSAGE(kUsbDeviceFound, "发现 RNDIS 设备 {}：通信接口 {}、数据接口 {}，签名 {:02x}/{:02x}/{:02x}{}",
                   "found RNDIS device {}: control interface {}, data interface {}, signature "
                   "{:02x}/{:02x}/{:02x}{}")
