@@ -359,11 +359,13 @@ Result<WriteResult> BpfLink::WriteFramesIndividually(FrameBatch frames) {
       ++result.frames_skipped;
       continue;
     }
-    const ssize_t written = ::write(fd_, frame.data, frame.length);
+    // EINTR 不是失败：重试同一个 write。旧实现直接 `continue`，那一帧既没
+    // 写出也不计入 frames_written/skipped，统计上凭空消失。
+    ssize_t written = -1;
+    do {
+      written = ::write(fd_, frame.data, frame.length);
+    } while (written < 0 && errno == EINTR);
     if (written < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
       // ENOBUFS 是暂时性的（接口发送队列满），不该当致命错误；调用方看
       // frames_written < frames.size() 就知道有没写完。
       if (errno == ENOBUFS || errno == EAGAIN) {
