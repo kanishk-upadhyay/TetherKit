@@ -45,7 +45,7 @@ enum class MalformedReason : std::uint8_t {
   kNotPacketMessage,   ///< MessageType 不是 REMOTE_NDIS_PACKET_MSG。
   kMessageTooShort,    ///< MessageLength < 44。
   kMessageOverruns,    ///< MessageLength 超出剩余缓冲。
-  kDataOutOfBounds,    ///< DataOffset + DataLength 超出 MessageLength。
+  kDataOutOfBounds,    ///< 数据区落在头部内，或 DataOffset + DataLength 超出 MessageLength。
   kFrameTooShort,      ///< DataLength < 14，装不下以太头。
   kFrameTooLong,       ///< DataLength 超过本机允许的单帧上限。
 };
@@ -101,6 +101,12 @@ class PacketMessageReader {
     // 用 64 位运算避免设备汇报巨大值时溢出。
     const std::uint64_t data_begin = static_cast<std::uint64_t>(kOffsetFieldBase) + data_offset;
     const std::uint64_t data_end = data_begin + data_length;
+    // DataOffset 必须落在 44 字节定长头之后。少了这条检查，一个把 DataOffset
+    // 报成 0（绝对偏移 8）的设备会让「帧」指进 RNDIS 头内部 —— data_end 仍在
+    // message_length 之内，于是被当成合法以太帧转发出去，把头部字段喂给 IP 栈。
+    if (data_begin < kPacketMsgHeaderBytes) [[unlikely]] {
+      return Fail(MalformedReason::kDataOutOfBounds);
+    }
     if (data_end > message_length) [[unlikely]] {
       return Fail(MalformedReason::kDataOutOfBounds);
     }

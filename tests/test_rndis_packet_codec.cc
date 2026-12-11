@@ -364,6 +364,27 @@ TEST_CASE("解码畸形输入：全部被识别且不读越界") {
     CHECK(summary.reason == MalformedReason::kDataOutOfBounds);
   }
 
+  SUBCASE("DataOffset 指向定长头内部") {
+    // 设备把 DataOffset 报成 0 → 绝对偏移 8，帧会指进 RNDIS 头里。
+    // data_end 仍落在 message_length 内，只靠越界检查拦不住。
+    std::vector<std::byte> transfer(kPacketMsgHeaderBytes + 64);
+    WritePacketMessage(transfer, {}, /*data_offset_field=*/0,
+                       kPacketMsgHeaderBytes + 64, 64);
+    const auto summary = DecodeAll(transfer);
+    CHECK(summary.final_outcome == ReadOutcome::kMalformed);
+    CHECK(summary.reason == MalformedReason::kDataOutOfBounds);
+  }
+
+  SUBCASE("DataOffset 恰好指向定长头末尾仍合法") {
+    // 36 是内联数据的标准值：绝对偏移 44 = 头部长度，不得被误判。
+    std::vector<std::byte> transfer(kPacketMsgHeaderBytes + 64);
+    WritePacketMessage(transfer, MakeFrame(64, 0x5A), kPacketInlineDataOffset,
+                       kPacketMsgHeaderBytes + 64, 64);
+    const auto summary = DecodeAll(transfer);
+    REQUIRE(summary.frames.size() == 1);
+    CHECK(FrameMatches(summary.frames[0], 64, 0x5A));
+  }
+
   SUBCASE("DataOffset 巨大值不得整数溢出") {
     std::vector<std::byte> transfer(kPacketMsgHeaderBytes + 64);
     WritePacketMessage(transfer, {}, 0xFFFF'FFF8U, kPacketMsgHeaderBytes + 64, 64);
