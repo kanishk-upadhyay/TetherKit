@@ -278,7 +278,13 @@ class UsbDataChannel final : public DataChannel {
 
   std::atomic<std::uint64_t> malformed_transfers_{0};
   std::atomic<bool> device_gone_{false};
+  /// 连续多少次 bulk IN 传输以 ERROR/OVERFLOW 完成（且未取得任何进展）。
+  /// 这两条计数分开是因为阈值不同：传输级抖动允许 32 次，重提交失败只允许 8 次
+  /// —— 共用一条计数会让「ERROR 且重提交失败」一次事务加两次，把 8 次阈值
+  /// 实际缩成 4 次。
   std::atomic<std::uint32_t> rx_consecutive_errors_{0};
+  /// 连续多少次 bulk IN 重提交失败。只有真正的 COMPLETED 传输会清零。
+  std::atomic<std::uint32_t> rx_consecutive_resubmit_failures_{0};
 
   /// 等待在飞计数归零。
   std::mutex drain_mutex_;

@@ -184,7 +184,9 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
 
   switch (transfer->status) {
     case LIBUSB_TRANSFER_COMPLETED: {
+      // 真正的进展：管道恢复健康，两条错误计数一起清零。
       rx_consecutive_errors_.store(0, std::memory_order_relaxed);
+      rx_consecutive_resubmit_failures_.store(0, std::memory_order_relaxed);
       const auto received = static_cast<std::size_t>(transfer->actual_length);
       if (received > 0 && rx_ring_ != nullptr) {
         // 批量发布：整个传输里的所有帧只做一次 release store。
@@ -284,7 +286,10 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
     //  并清了 IN_FLIGHT 标志，且不持 itransfer->lock）。
     int rc = ::libusb_submit_transfer(slot.transfer);
     if (rc == LIBUSB_SUCCESS) {
-      rx_consecutive_errors_.store(0, std::memory_order_relaxed);
+      // 注意：这里**不**清零错误计数。成功「重新排队」只证明传输提交成功，
+      // 不证明这条管道已经恢复；只有真正收到一次 COMPLETED 传输才算取得进展
+      // （见上面的 done 分支）。否则一个所有传输都 status=ERROR、但每次都能
+      // 重新提交成功的坏端点会永远把计数清零，32 次阈值的保护形同虚设。
       return;  // 在飞计数保持不变：一进一出
     }
     if (rc == LIBUSB_ERROR_PIPE || rc == LIBUSB_ERROR_NOT_FOUND ||
@@ -297,8 +302,7 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
           clear_status) {
         rc = ::libusb_submit_transfer(slot.transfer);
         if (rc == LIBUSB_SUCCESS) {
-          rx_consecutive_errors_.store(0, std::memory_order_relaxed);
-          return;
+          return;  // 同理：重新提交成功不等于已恢复，等 COMPLETED 再清零。
         }
       } else {
         TETHERKIT_ERROR_TR(Msg::kUsbBulkInClearHaltFailed, clear_status.error().ToString());
@@ -306,7 +310,7 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
     }
     if (!shutting_down_.load(std::memory_order_acquire)) {
       const std::uint32_t failures =
-          rx_consecutive_errors_.fetch_add(1, std::memory_order_relaxed) + 1;
+          rx_consecutive_resubmit_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
       // 只有 NO_DEVICE 是硬信号；NOT_FOUND/OTHER 必须连续失败到阈值才算断开。
       if (detail::ClassifyRxResubmitFailure(rc == LIBUSB_ERROR_NO_DEVICE, failures) ==
           detail::RxResubmitOutcome::kDeclareDeviceGone) {
