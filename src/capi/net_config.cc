@@ -74,6 +74,12 @@ constexpr std::string_view kRoutePath = "/sbin/route";
 /// 前三次重传。再长就该告诉用户「对面大概没有 DHCP 服务器」而不是继续转圈。
 constexpr std::chrono::seconds kDhcpLeaseTimeout{10};
 constexpr std::chrono::milliseconds kDhcpPollInterval{250};
+/// 已有可用租约时，等待 router 选项出现的窗口。
+///
+/// 地址和 router 是两个独立的 DHCP 选项，写入 IPConfiguration 的时机可能相差
+/// 几毫秒到几十毫秒。这里只等很短的一小段，避免为了一个立刻可读的网关把本来
+/// 还有效的租约拆掉重来。
+constexpr std::chrono::milliseconds kLiveLeaseRouterWait{1000};
 
 // ---------------------------------------------------------------------------
 // 参数校验
@@ -498,13 +504,23 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
   const bool has_address = QueryAddress(interface_name, SIOCGIFADDR).has_value();
   const auto config_method = QueryConfigMethod(interface_name);
   if (has_address && config_method.has_value() && *config_method == "DHCP") {
-    const auto existing_router = QueryDhcpRouter(interface_name);
     if (!set_default_route) {
       resume_guard.active = false;
       GlobalRouteSupervisor().Stop();
       ClearGlobalDefaultRoute(interface_name);
       TETHERKIT_INFO("{} 已有 DHCP 租约，保留现有地址（不接管默认路由）", interface_name);
       return tetherkit::Ok();
+    }
+    // router 选项可能比地址晚出现。给一个很短的窗口重试，而不是为了一个
+    // 几毫秒的时序差把仍然有效的租约拆掉重来（那会阻塞到 10 秒超时）。
+    auto existing_router = QueryDhcpRouter(interface_name);
+    if (!existing_router.has_value()) {
+      const auto router_deadline = std::chrono::steady_clock::now() + kLiveLeaseRouterWait;
+      while (!existing_router.has_value() &&
+             std::chrono::steady_clock::now() < router_deadline) {
+        std::this_thread::sleep_for(kDhcpPollInterval);
+        existing_router = QueryDhcpRouter(interface_name);
+      }
     }
     if (existing_router.has_value()) {
       TETHERKIT_RETURN_IF_ERROR(PromoteToGlobalDefaultRoute(*existing_router));
@@ -514,9 +530,15 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
                      *existing_router);
       return tetherkit::Ok();
     }
-    // 地址还在但读不到网关：不要拆租约，交给守护器用上一次的网关继续修复。
-    TETHERKIT_WARN("{} 已有 DHCP 地址但读不到网关，保留地址并等待路由守护器修复", interface_name);
-    return tetherkit::Ok();
+    if (was_supervising) {
+      // 守护器本来就在跑：不要拆租约，解冻后它会用上一次的网关继续修复。
+      TETHERKIT_WARN("{} 已有 DHCP 地址但读不到网关，保留地址并等待路由守护器修复", interface_name);
+      return tetherkit::Ok();
+    }
+    // 守护器没在跑，没人会用上一次的网关补路由。此刻「保留租约」等于把
+    // 「默认路由没设上」谎报成成功，所以回退到标准的重新申请流程 —— 这是
+    // 唯一既能拿到 router、又能如实报告失败的路。
+    TETHERKIT_WARN("{} 已有 DHCP 地址但读不到网关且没有守护器，重新申请租约", interface_name);
   }
 
   // 若网卡上已有旧租约（例如从静态切到 DHCP，或重连换了 MAC），先 NONE 再 DHCP
