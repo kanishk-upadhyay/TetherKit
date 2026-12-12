@@ -734,13 +734,9 @@ void Runtime::OnDeviceReset(bool addressing_lost) {
   TETHERKIT_WARN_TR(Msg::kCoreDeviceReset,
                     Text(addressing_lost ? Msg::kCoreAddressingLost : Msg::kCoreAddressingKept));
 
-  // 复位期间设备丢弃了所有未完成的数据包。短暂暂停让状态机把包过滤重放完，
-  // 避免在设备重建内部状态的窗口里继续灌数据。
-  if (bridge_ != nullptr) {
-    bridge_->SetPaused(true);
-    bridge_->SetPaused(false);
-  }
-
+  // 这里刻意不暂停/恢复桥接层：本回调发生在包过滤器重放**之前**，两次
+  // SetPaused 紧挨着调用等于什么都没停（只是白等一次 RX 线程的确认）。
+  // 复位期间已经被设备丢弃的在飞数据包也收不回来，暂停毫无补救作用。
   Emit(RuntimeEvent{.kind = RuntimeEvent::Kind::kDeviceReset, .a = addressing_lost ? 1 : 0});
 }
 
