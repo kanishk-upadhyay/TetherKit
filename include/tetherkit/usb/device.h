@@ -44,6 +44,7 @@
 #include <libusb.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -250,12 +251,35 @@ class UsbControlChannel final : public rndis::ControlChannel {
 
  private:
   struct NotificationGate {
+    /// 引用计数：所有者持 1，每个在飞 transfer 持 1。
+    ///
+    /// 为什么需要它：停机超时后 transfer 会被故意泄漏，迟到的回调仍会带着
+    /// 这个 gate 指针回来。没有引用计数就无法判定「现在删 gate 安全吗」，
+    /// 而提前释放 gate 就是 use-after-free。
+    std::atomic<int> refs{1};
     std::atomic<bool> alive{true};
+    /// 保护 alive 与 in_callback 的握手。回调必须先在这把锁下确认 alive
+    /// 再置 in_callback，停机侧也在这把锁下置 alive=false 并等待回调退出 ——
+    /// 否则「回调已读到 alive=true、还没标记 in_callback」的窗口会让对象
+    /// 在回调调用 owner 之前就被销毁。
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool in_callback = false;
     UsbControlChannel* owner = nullptr;
+
+    void AddRef() noexcept { refs.fetch_add(1, std::memory_order_relaxed); }
+
+    /// 释放一个引用；最后一个引用负责删除自身。
+    void Release() noexcept {
+      if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete this;
+      }
+    }
   };
 
   static void NotificationCallbackTrampoline(::libusb_transfer* transfer);
-  void OnNotificationComplete() noexcept;
+  /// 处理一次中断完成。返回 true 表示已重新提交、transfer 引用继续有效。
+  [[nodiscard]] bool OnNotificationComplete(::libusb_transfer* transfer) noexcept;
 
   Device* device_;
   std::uint32_t timeout_millis_;

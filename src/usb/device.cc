@@ -511,8 +511,11 @@ UsbControlChannel::~UsbControlChannel() {
     notification_transfer_ = nullptr;
   }
   if (notification_gate_ != nullptr) {
+    // 正常回收：回调已退出（in_flight=false），owner 是最后一个引用。
+    // 若停机走了超时路径，gate 已在 StopNotificationListener 里脱离所有权，
+    // 迟到的回调会通过引用计数自己回收。
     notification_gate_->alive.store(false, std::memory_order_release);
-    delete notification_gate_;
+    notification_gate_->Release();
     notification_gate_ = nullptr;
   }
 }
@@ -555,9 +558,12 @@ Status UsbControlChannel::StartNotificationListener() {
   const std::lock_guard<std::mutex> submit_guard(notification_submit_mutex_);
   notification_stopping_.store(false, std::memory_order_release);
   notification_in_flight_.store(true, std::memory_order_release);
+  // 每个在飞 transfer 持一个 gate 引用，直到回调确认不再重提交。
+  notification_gate_->AddRef();
   const int rc = ::libusb_submit_transfer(notification_transfer_);
   if (rc != LIBUSB_SUCCESS) {
     notification_in_flight_.store(false, std::memory_order_release);
+    notification_gate_->Release();
     return std::unexpected(Error::FromLibUsb(rc, Tr(Msg::kUsbSubmitInterruptFailed)));
   }
   TETHERKIT_DEBUG_TR(Msg::kUsbNotificationStarted, device_->InterruptInEndpoint());
@@ -583,6 +589,9 @@ void UsbControlChannel::StopNotificationListener() {
   // 等回调回来。⚠️ 与数据通道同理：**不能从 libusb 事件线程调用本函数**，
   // 否则就是自己等自己。超时后不释放 transfer（宁可泄漏也不 use-after-free）。
   constexpr int kMaxWaitMillis = 2000;
+  // 停机超时后再给「已在执行的回调」一点时间退出（OnNotificationComplete 极短，
+  // 只有 CLEAR_HALT 卡住这种病态情况才会用满）。
+  constexpr int kGateDrainMillis = 500;
   for (int waited = 0;
        notification_in_flight_.load(std::memory_order_acquire) && waited < kMaxWaitMillis;
        ++waited) {
@@ -590,26 +599,61 @@ void UsbControlChannel::StopNotificationListener() {
   }
   if (notification_in_flight_.load(std::memory_order_acquire)) {
     TETHERKIT_ERROR_TR(Msg::kUsbInterruptReclaimTimeout);
-    if (notification_gate_ != nullptr) {
-      notification_gate_->alive.store(false, std::memory_order_release);
-      notification_gate_ = nullptr;
-    }
+    // 超时是病态路径：事件线程可能已经不再 pump，回调要么还没开始，要么正卡在
+    // 某处。此时不能释放 transfer，也不能让 owner 先死 —— 迟到的回调仍会带着
+    // gate 指针回来。把 gate 交给引用计数：先切断 owner（alive=false），若回调
+    // 正在执行则短暂等它离开，再释放 owner 引用；最后一个引用负责 delete。
+    NotificationGate* gate = notification_gate_;
+    notification_gate_ = nullptr;
     notification_transfer_ = nullptr;  // 故意泄漏
+    if (gate != nullptr) {
+      std::unique_lock<std::mutex> lock(gate->mutex);
+      gate->alive.store(false, std::memory_order_release);
+      gate->cv.wait_for(lock, std::chrono::milliseconds(kGateDrainMillis),
+                        [gate] { return !gate->in_callback; });
+      lock.unlock();
+      gate->Release();
+    }
   }
 }
 
 void UsbControlChannel::NotificationCallbackTrampoline(::libusb_transfer* transfer) {
   auto* gate = static_cast<NotificationGate*>(transfer->user_data);
-  if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
-    delete gate;
+  if (gate == nullptr) {
     return;
   }
-  gate->owner->OnNotificationComplete();
+
+  // 「确认存活 + 标记回调进行中」必须在同一把锁下完成：否则存在
+  // 「回调读到 alive=true、尚未置 in_callback」的窗口，停机侧会误以为没有
+  // 回调在跑而提前销毁 owner。
+  bool alive = false;
+  {
+    const std::lock_guard<std::mutex> lock(gate->mutex);
+    alive = gate->alive.load(std::memory_order_acquire);
+    if (alive) {
+      gate->in_callback = true;
+    }
+  }
+  if (!alive) {
+    // transfer 已在停机时脱离所有权；自己释放它持有的引用（最后一个删除 gate）。
+    gate->Release();
+    return;
+  }
+
+  const bool resubmitted = gate->owner->OnNotificationComplete(transfer);
+
+  {
+    const std::lock_guard<std::mutex> lock(gate->mutex);
+    gate->in_callback = false;
+  }
+  gate->cv.notify_all();
+  if (!resubmitted) {
+    gate->Release();
+  }
 }
 
-void UsbControlChannel::OnNotificationComplete() noexcept {
+bool UsbControlChannel::OnNotificationComplete(::libusb_transfer* transfer) noexcept {
   // 本函数在 libusb 事件线程上执行，只做极轻的工作。
-  const ::libusb_transfer* transfer = notification_transfer_;
   bool resubmit = true;
 
   switch (transfer->status) {
@@ -648,11 +692,12 @@ void UsbControlChannel::OnNotificationComplete() noexcept {
   {
     const std::lock_guard<std::mutex> submit_guard(notification_submit_mutex_);
     if (!notification_stopping_.load(std::memory_order_acquire) && resubmit &&
-        ::libusb_submit_transfer(notification_transfer_) == LIBUSB_SUCCESS) {
-      return;  // 仍在飞
+        ::libusb_submit_transfer(transfer) == LIBUSB_SUCCESS) {
+      return true;  // 仍在飞，transfer 引用继续有效
     }
   }
   notification_in_flight_.store(false, std::memory_order_release);
+  return false;
 }
 
 Status UsbControlChannel::SendMessage(std::span<const std::byte> message) {
