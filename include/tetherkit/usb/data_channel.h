@@ -219,12 +219,21 @@ class UsbDataChannel final : public DataChannel {
  private:
   UsbDataChannel() = default;
 
+  struct Slot;
+
+  struct CallbackGate {
+    std::atomic<bool> alive{true};
+    UsbDataChannel* owner = nullptr;
+    Slot* slot = nullptr;
+  };
+
   /// 池中的一个传输及其缓冲。
   struct Slot {
     ::libusb_transfer* transfer = nullptr;
     std::byte* buffer = nullptr;
     std::uint32_t buffer_bytes = 0;
     UsbDataChannel* owner = nullptr;
+    CallbackGate* gate = nullptr;
     std::uint32_t index = 0;
   };
 
@@ -285,7 +294,14 @@ class UsbDataChannel final : public DataChannel {
   std::atomic<std::uint32_t> rx_consecutive_errors_{0};
   /// 连续多少次 bulk IN 重提交失败。只有真正的 COMPLETED 传输会清零。
   std::atomic<std::uint32_t> rx_consecutive_resubmit_failures_{0};
+  /// 接收池是否已经整批提交完毕。
+  ///
+  /// 用来避免启动期间的误判：StartReceiving 逐个提交槽位，回调可能在循环
+  /// 结束前就把「暂时唯一在飞的槽位」退役，使 outstanding_ 瞬时归零。
+  std::atomic<bool> rx_primed_{false};
 
+  /// 串行化提交与 Shutdown 取消，防止回调在 Shutdown 置位并取消后仍提交传输。
+  std::mutex submit_mutex_;
   /// 等待在飞计数归零。
   std::mutex drain_mutex_;
   std::condition_variable drain_condition_;

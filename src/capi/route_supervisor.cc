@@ -160,6 +160,11 @@ bool RouteSupervisor::IsPaused() const noexcept {
   return paused_;
 }
 
+std::string RouteSupervisor::DesiredInterface() const {
+  const std::lock_guard<std::mutex> guard(mutex_);
+  return desired_interface_;
+}
+
 void RouteSupervisor::CheckOnce() {
   std::string interface_name;
   std::string router;

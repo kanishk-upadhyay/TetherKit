@@ -393,7 +393,8 @@ Device::~Device() {
 }
 
 Status Device::ResolveEndpoints(const ::libusb_config_descriptor& config) {
-  std::uint8_t data_alt_setting = 0;
+  std::uint8_t bulk_in_alt_setting = 0;
+  std::uint8_t bulk_out_alt_setting = 0;
   std::uint8_t control_alt_setting = 0;
   for (std::uint8_t i = 0; i < config.bNumInterfaces; ++i) {
     const ::libusb_interface& interface = config.interface[i];
@@ -416,10 +417,10 @@ Status Device::ResolveEndpoints(const ::libusb_config_descriptor& config) {
           if (is_in && bulk_in_endpoint_ == 0) {
             bulk_in_endpoint_ = endpoint.bEndpointAddress;
             bulk_max_packet_size_ = endpoint.wMaxPacketSize;
-            data_alt_setting = descriptor.bAlternateSetting;
+            bulk_in_alt_setting = descriptor.bAlternateSetting;
           } else if (!is_in && bulk_out_endpoint_ == 0) {
             bulk_out_endpoint_ = endpoint.bEndpointAddress;
-            data_alt_setting = descriptor.bAlternateSetting;
+            bulk_out_alt_setting = descriptor.bAlternateSetting;
             if (bulk_max_packet_size_ == 0) {
               bulk_max_packet_size_ = endpoint.wMaxPacketSize;
             }
@@ -449,9 +450,14 @@ Status Device::ResolveEndpoints(const ::libusb_config_descriptor& config) {
       return std::unexpected(Error::FromLibUsb(rc, "设置控制接口 alternate setting 失败"));
     }
   }
-  if (data_alt_setting != 0) {
+  if (bulk_in_alt_setting != bulk_out_alt_setting) {
+    return std::unexpected(Error::Generic(
+        std::format("Bulk IN (alt {}) and Bulk OUT (alt {}) reside on different alternate settings",
+                    bulk_in_alt_setting, bulk_out_alt_setting)));
+  }
+  if (bulk_in_alt_setting != 0) {
     const int rc = ::libusb_set_interface_alt_setting(handle_, candidate_.data_interface,
-                                                      data_alt_setting);
+                                                      bulk_in_alt_setting);
     if (rc != LIBUSB_SUCCESS) {
       return std::unexpected(Error::FromLibUsb(rc, "设置数据接口 alternate setting 失败"));
     }
@@ -504,6 +510,11 @@ UsbControlChannel::~UsbControlChannel() {
     ::libusb_free_transfer(notification_transfer_);
     notification_transfer_ = nullptr;
   }
+  if (notification_gate_ != nullptr) {
+    notification_gate_->alive.store(false, std::memory_order_release);
+    delete notification_gate_;
+    notification_gate_ = nullptr;
+  }
 }
 
 // =============================================================================
@@ -527,14 +538,22 @@ Status UsbControlChannel::StartNotificationListener() {
     return std::unexpected(Error::Generic(Tr(Msg::kUsbAllocInterruptTransferFailed)));
   }
 
+  if (notification_gate_ == nullptr) {
+    notification_gate_ = new NotificationGate{.owner = this};
+  } else {
+    notification_gate_->alive.store(true, std::memory_order_release);
+  }
+
   // timeout 传 0：中断端点上本来就是「有事才来」，无限等待正是我们要的语义。
   // 这里不会卡住任何线程 —— 完成回调跑在 libusb 事件线程上。
   ::libusb_fill_interrupt_transfer(
       notification_transfer_, device_->Handle(), device_->InterruptInEndpoint(),
       reinterpret_cast<unsigned char*>(notification_buffer_.data()),
       static_cast<int>(notification_buffer_.size()),
-      &UsbControlChannel::NotificationCallbackTrampoline, this, /*timeout=*/0);
+      &UsbControlChannel::NotificationCallbackTrampoline, notification_gate_, /*timeout=*/0);
 
+  const std::lock_guard<std::mutex> submit_guard(notification_submit_mutex_);
+  notification_stopping_.store(false, std::memory_order_release);
   notification_in_flight_.store(true, std::memory_order_release);
   const int rc = ::libusb_submit_transfer(notification_transfer_);
   if (rc != LIBUSB_SUCCESS) {
@@ -549,12 +568,15 @@ void UsbControlChannel::StopNotificationListener() {
   if (notification_transfer_ == nullptr) {
     return;
   }
-  notification_stopping_.store(true, std::memory_order_release);
+  {
+    const std::lock_guard<std::mutex> submit_guard(notification_submit_mutex_);
+    notification_stopping_.store(true, std::memory_order_release);
 
-  if (notification_in_flight_.load(std::memory_order_acquire)) {
-    const int rc = ::libusb_cancel_transfer(notification_transfer_);
-    if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_NOT_FOUND) {
-      TETHERKIT_DEBUG_TR(Msg::kUsbCancelInterruptReturned, ::libusb_error_name(rc));
+    if (notification_in_flight_.load(std::memory_order_acquire)) {
+      const int rc = ::libusb_cancel_transfer(notification_transfer_);
+      if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_NOT_FOUND) {
+        TETHERKIT_DEBUG_TR(Msg::kUsbCancelInterruptReturned, ::libusb_error_name(rc));
+      }
     }
   }
 
@@ -568,12 +590,21 @@ void UsbControlChannel::StopNotificationListener() {
   }
   if (notification_in_flight_.load(std::memory_order_acquire)) {
     TETHERKIT_ERROR_TR(Msg::kUsbInterruptReclaimTimeout);
+    if (notification_gate_ != nullptr) {
+      notification_gate_->alive.store(false, std::memory_order_release);
+      notification_gate_ = nullptr;
+    }
     notification_transfer_ = nullptr;  // 故意泄漏
   }
 }
 
 void UsbControlChannel::NotificationCallbackTrampoline(::libusb_transfer* transfer) {
-  static_cast<UsbControlChannel*>(transfer->user_data)->OnNotificationComplete();
+  auto* gate = static_cast<NotificationGate*>(transfer->user_data);
+  if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
+    delete gate;
+    return;
+  }
+  gate->owner->OnNotificationComplete();
 }
 
 void UsbControlChannel::OnNotificationComplete() noexcept {
@@ -614,11 +645,12 @@ void UsbControlChannel::OnNotificationComplete() noexcept {
       break;
   }
 
-  if (notification_stopping_.load(std::memory_order_acquire)) {
-    resubmit = false;
-  }
-  if (resubmit && ::libusb_submit_transfer(notification_transfer_) == LIBUSB_SUCCESS) {
-    return;  // 仍在飞
+  {
+    const std::lock_guard<std::mutex> submit_guard(notification_submit_mutex_);
+    if (!notification_stopping_.load(std::memory_order_acquire) && resubmit &&
+        ::libusb_submit_transfer(notification_transfer_) == LIBUSB_SUCCESS) {
+      return;  // 仍在飞
+    }
   }
   notification_in_flight_.store(false, std::memory_order_release);
 }

@@ -69,6 +69,7 @@ class RouteSupervisor final {
 
   [[nodiscard]] bool IsRunning() const noexcept;
   [[nodiscard]] bool IsPaused() const noexcept;
+  [[nodiscard]] std::string DesiredInterface() const;
 
  private:
   void RunLoop();

@@ -401,9 +401,12 @@ Result<WriteResult> BpfLink::WriteFramesBatched(FrameBatch frames) {
     if (cursor == 0) {
       return Ok();
     }
-    const ssize_t written = ::write(fd_, write_buffer_.data(), cursor);
+    ssize_t written = -1;
+    do {
+      written = ::write(fd_, write_buffer_.data(), cursor);
+    } while (written < 0 && errno == EINTR);
     if (written < 0) {
-      if (errno == ENOBUFS || errno == EAGAIN || errno == EINTR) {
+      if (errno == ENOBUFS || errno == EAGAIN) {
         // 暂时性失败：这一批没发出去，如实反映在返回值里。
         cursor = 0;
         pending_frames = 0;

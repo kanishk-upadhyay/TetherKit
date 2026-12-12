@@ -46,6 +46,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -248,6 +249,11 @@ class UsbControlChannel final : public rndis::ControlChannel {
   }
 
  private:
+  struct NotificationGate {
+    std::atomic<bool> alive{true};
+    UsbControlChannel* owner = nullptr;
+  };
+
   static void NotificationCallbackTrampoline(::libusb_transfer* transfer);
   void OnNotificationComplete() noexcept;
 
@@ -261,6 +267,8 @@ class UsbControlChannel final : public rndis::ControlChannel {
 
   /// 常驻的异步中断传输。
   ::libusb_transfer* notification_transfer_ = nullptr;
+  NotificationGate* notification_gate_ = nullptr;
+  std::mutex notification_submit_mutex_;
   /// 设备是否通报了「有响应可取」。由事件线程置位，控制线程消费。
   std::atomic<bool> notification_pending_{false};
   /// 中断传输是否在飞。用于停机时等待回调回收（避免 use-after-free）。

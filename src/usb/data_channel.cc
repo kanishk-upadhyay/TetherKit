@@ -107,12 +107,18 @@ Status UsbDataChannel::AllocatePool(std::vector<Slot>& pool, std::uint32_t count
     if (slot.transfer == nullptr) {
       return std::unexpected(Error::Generic(Tr(Msg::kUsbAllocTransferFailed)));
     }
+    slot.gate = new CallbackGate{.owner = this, .slot = &slot};
   }
   return Ok();
 }
 
 void UsbDataChannel::FreePool(std::vector<Slot>& pool) noexcept {
   for (Slot& slot : pool) {
+    if (slot.gate != nullptr) {
+      slot.gate->alive.store(false, std::memory_order_release);
+      delete slot.gate;
+      slot.gate = nullptr;
+    }
     if (slot.transfer != nullptr) {
       ::libusb_free_transfer(slot.transfer);
       slot.transfer = nullptr;
@@ -139,6 +145,14 @@ Status UsbDataChannel::StartReceiving(FrameRing& rx_ring, DirectionCounters& rx_
       return status;
     }
   }
+  // 整批提交完毕才允许「池空了」的判定生效（见 OnReceiveComplete 末尾）。
+  rx_primed_.store(true, std::memory_order_release);
+  // 极端情况：所有槽位的回调都在上面的循环里跑完并退役了。此时不会再有任何
+  // RX 完成回调，必须立刻按断开处理，否则数据通道会静默地永远收不到包。
+  if (outstanding_.load(std::memory_order_acquire) == 0) {
+    device_gone_.store(true, std::memory_order_release);
+    TETHERKIT_WARN_TR(Msg::kUsbBulkInPoolExhausted);
+  }
   TETHERKIT_DEBUG_TR(Msg::kUsbBulkInSubmitted, rx_pool_.size());
   return Ok();
 }
@@ -147,7 +161,7 @@ Status UsbDataChannel::SubmitReceive(Slot& slot) {
   ::libusb_fill_bulk_transfer(
       slot.transfer, device_->Handle(), device_->BulkInEndpoint(),
       reinterpret_cast<unsigned char*>(slot.buffer), static_cast<int>(slot.buffer_bytes),
-      &UsbDataChannel::ReceiveCallbackTrampoline, &slot,
+      &UsbDataChannel::ReceiveCallbackTrampoline, slot.gate,
       static_cast<unsigned int>(config_.rx_timeout_millis));
 
   // **刻意不设 LIBUSB_TRANSFER_SHORT_NOT_OK。**
@@ -157,6 +171,10 @@ Status UsbDataChannel::SubmitReceive(Slot& slot) {
   slot.transfer->flags = 0;
 
   // 先递增在飞计数再提交：否则回调可能在递增之前就跑完，导致计数下溢。
+  const std::lock_guard<std::mutex> submit_guard(submit_mutex_);
+  if (shutting_down_.load(std::memory_order_acquire)) {
+    return std::unexpected(Error::Generic("data channel shutting down"));
+  }
   outstanding_.fetch_add(1, std::memory_order_acq_rel);
 
   const int rc = ::libusb_submit_transfer(slot.transfer);
@@ -168,8 +186,12 @@ Status UsbDataChannel::SubmitReceive(Slot& slot) {
 }
 
 void UsbDataChannel::ReceiveCallbackTrampoline(::libusb_transfer* transfer) {
-  auto* slot = static_cast<Slot*>(transfer->user_data);
-  slot->owner->OnReceiveComplete(*slot);
+  auto* gate = static_cast<CallbackGate*>(transfer->user_data);
+  if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
+    delete gate;
+    return;
+  }
+  gate->owner->OnReceiveComplete(*gate->slot);
 }
 
 void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
@@ -281,51 +303,66 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
   }
 
   if (should_resubmit) {
-    // 官方保证：在回调里直接 resubmit 同一个 transfer 是安全的
-    // （usbi_handle_transfer_completion 在调回调前已把它移出 flying list
-    //  并清了 IN_FLIGHT 标志，且不持 itransfer->lock）。
-    int rc = ::libusb_submit_transfer(slot.transfer);
-    if (rc == LIBUSB_SUCCESS) {
-      // 注意：这里**不**清零错误计数。成功「重新排队」只证明传输提交成功，
-      // 不证明这条管道已经恢复；只有真正收到一次 COMPLETED 传输才算取得进展
-      // （见上面的 done 分支）。否则一个所有传输都 status=ERROR、但每次都能
-      // 重新提交成功的坏端点会永远把计数清零，32 次阈值的保护形同虚设。
-      return;  // 在飞计数保持不变：一进一出
-    }
-    if (rc == LIBUSB_ERROR_PIPE || rc == LIBUSB_ERROR_NOT_FOUND ||
-        rc == LIBUSB_ERROR_OTHER) {
-      // macOS IOKit 上部分端点错误以 TRANSFER_ERROR(status=1) 返回而非 STALL，
-      // 且接口恢复窗口内 ep_to_pipeRef() 会短暂失败并返回 NOT_FOUND。
-      // 二者都可以先用 ClearHalt 清管道阻塞再重试一次 —— 直接判「设备拔了」
-      // 会把一次瞬时 RX 抖动升级成整条数据路径的拆除与重连风暴。
-      if (const auto clear_status = device_->ClearHalt(device_->BulkInEndpoint());
-          clear_status) {
+    int rc = LIBUSB_SUCCESS;
+    {
+      const std::lock_guard<std::mutex> submit_guard(submit_mutex_);
+      if (shutting_down_.load(std::memory_order_acquire)) {
+        should_resubmit = false;
+      } else {
         rc = ::libusb_submit_transfer(slot.transfer);
         if (rc == LIBUSB_SUCCESS) {
-          return;  // 同理：重新提交成功不等于已恢复，等 COMPLETED 再清零。
+          return;  // 在飞计数保持不变：一进一出
+        }
+      }
+    }
+    if (should_resubmit &&
+        (rc == LIBUSB_ERROR_PIPE || rc == LIBUSB_ERROR_NOT_FOUND ||
+         rc == LIBUSB_ERROR_OTHER)) {
+      if (const auto clear_status = device_->ClearHalt(device_->BulkInEndpoint());
+          clear_status) {
+        const std::lock_guard<std::mutex> submit_guard(submit_mutex_);
+        if (shutting_down_.load(std::memory_order_acquire)) {
+          should_resubmit = false;
+        } else {
+          rc = ::libusb_submit_transfer(slot.transfer);
+          if (rc == LIBUSB_SUCCESS) {
+            return;
+          }
         }
       } else {
         TETHERKIT_ERROR_TR(Msg::kUsbBulkInClearHaltFailed, clear_status.error().ToString());
       }
     }
-    if (!shutting_down_.load(std::memory_order_acquire)) {
-      const std::uint32_t failures =
-          rx_consecutive_resubmit_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
-      // 只有 NO_DEVICE 是硬信号；NOT_FOUND/OTHER 必须连续失败到阈值才算断开。
-      if (detail::ClassifyRxResubmitFailure(rc == LIBUSB_ERROR_NO_DEVICE, failures) ==
-          detail::RxResubmitOutcome::kDeclareDeviceGone) {
-        device_gone_.store(true, std::memory_order_release);
+    if (should_resubmit) {
+      if (!shutting_down_.load(std::memory_order_acquire)) {
+        const std::uint32_t failures =
+            rx_consecutive_resubmit_failures_.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (detail::ClassifyRxResubmitFailure(rc == LIBUSB_ERROR_NO_DEVICE, failures) ==
+            detail::RxResubmitOutcome::kDeclareDeviceGone) {
+          device_gone_.store(true, std::memory_order_release);
+        }
       }
+      TETHERKIT_WARN_TR(Msg::kUsbBulkInResubmitFailed, ::libusb_error_name(rc));
     }
-    TETHERKIT_WARN_TR(Msg::kUsbBulkInResubmitFailed, ::libusb_error_name(rc));
   }
 
   // 该传输就此退出飞行。通知可能正在等待归零的 Shutdown()。
   //
-  // ⚠️ 这里**不能**因为「最后一个在飞传输回收」就宣布 device_gone_：
-  //    瞬时重提交失败会让池自然排空，而上层真正的断开信号来自 NO_DEVICE 与
-  //    控制通道的保活错误。在此升级会把可自愈的抖动变成一次完整重连。
+  // ⚠️ 单个槽位的瞬时重提交失败会让它退役，但**不能**据此宣布 device_gone_：
+  //    上层真正的断开信号来自 NO_DEVICE 与保活错误，把可自愈的抖动升级成一次
+  //    完整重连不值得。
+  //
+  //    只有**整个池**都退役（outstanding_ 归零、没有停机、也没判过断开）才是
+  //    例外：此时再也没有在飞传输，也就永远不会有下一个完成回调，RX 表面上
+  //    「链路还在」实际上永久停摆。零星失败（被后续 COMPLETED 重置计数）正是
+  //    这样在长会话里慢慢吃掉池子的 —— 靠这里兜底，触发重连把池重建出来。
   if (outstanding_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    if (rx_primed_.load(std::memory_order_acquire) &&
+        !shutting_down_.load(std::memory_order_acquire) &&
+        !device_gone_.load(std::memory_order_acquire)) {
+      device_gone_.store(true, std::memory_order_release);
+      TETHERKIT_WARN_TR(Msg::kUsbBulkInPoolExhausted);
+    }
     const std::lock_guard<std::mutex> guard(drain_mutex_);
     drain_condition_.notify_all();
   }
@@ -412,13 +449,14 @@ Result<SendOutcome> UsbDataChannel::SendFrames(std::span<const FrameView> frames
     ::libusb_fill_bulk_transfer(
         slot.transfer, device_->Handle(), device_->BulkOutEndpoint(),
         reinterpret_cast<unsigned char*>(slot.buffer), static_cast<int>(transfer_bytes),
-        &UsbDataChannel::SendCallbackTrampoline, &slot,
+        &UsbDataChannel::SendCallbackTrampoline, slot.gate,
         static_cast<unsigned int>(config_.tx_timeout_millis));
     slot.transfer->flags = 0;
 
     outstanding_.fetch_add(1, std::memory_order_acq_rel);
     int rc = ::libusb_submit_transfer(slot.transfer);
-    if (rc == LIBUSB_ERROR_PIPE) {
+    if (rc == LIBUSB_ERROR_PIPE || rc == LIBUSB_ERROR_NOT_FOUND ||
+        rc == LIBUSB_ERROR_OTHER) {
       outstanding_.fetch_sub(1, std::memory_order_acq_rel);
       if (const auto clear_status = device_->ClearHalt(device_->BulkOutEndpoint()); clear_status) {
         outstanding_.fetch_add(1, std::memory_order_acq_rel);
@@ -426,9 +464,7 @@ Result<SendOutcome> UsbDataChannel::SendFrames(std::span<const FrameView> frames
       } else {
         TETHERKIT_WARN("Bulk OUT ClearHalt 失败：{}", clear_status.error().ToString());
         if (clear_status.error().Domain() == ErrorDomain::kLibUsb &&
-            (clear_status.error().Code() == LIBUSB_ERROR_NO_DEVICE ||
-             clear_status.error().Code() == LIBUSB_ERROR_NOT_FOUND ||
-             clear_status.error().Code() == LIBUSB_ERROR_OTHER)) {
+            clear_status.error().Code() == LIBUSB_ERROR_NO_DEVICE) {
           device_gone_.store(true, std::memory_order_release);
         }
         if (!tx_free_slots_->TryPush(slot_index)) {
@@ -443,8 +479,7 @@ Result<SendOutcome> UsbDataChannel::SendFrames(std::span<const FrameView> frames
       if (!tx_free_slots_->TryPush(slot_index)) {
         TETHERKIT_ERROR_TR(Msg::kUsbReturnTxSlotFailed, slot_index);
       }
-      if (rc == LIBUSB_ERROR_NO_DEVICE || rc == LIBUSB_ERROR_NOT_FOUND ||
-          rc == LIBUSB_ERROR_OTHER) {
+      if (rc == LIBUSB_ERROR_NO_DEVICE) {
         device_gone_.store(true, std::memory_order_release);
       }
       async_send_errors_.fetch_add(1, std::memory_order_relaxed);
@@ -471,8 +506,12 @@ bool UsbDataChannel::WaitForSendCapacity(std::uint32_t timeout_millis) {
 }
 
 void UsbDataChannel::SendCallbackTrampoline(::libusb_transfer* transfer) {
-  auto* slot = static_cast<Slot*>(transfer->user_data);
-  slot->owner->OnSendComplete(*slot);
+  auto* gate = static_cast<CallbackGate*>(transfer->user_data);
+  if (gate == nullptr || !gate->alive.load(std::memory_order_acquire)) {
+    delete gate;
+    return;
+  }
+  gate->owner->OnSendComplete(*gate->slot);
 }
 
 void UsbDataChannel::OnSendComplete(Slot& slot) noexcept {
@@ -538,34 +577,30 @@ void UsbDataChannel::Shutdown() {
   // 而递减它的回调正是在事件线程上跑的 —— 在那里等就是自己等自己，必然死锁。
   // 正确的调用者是控制线程或主线程。
 
-  // 1. 置停机标志。回调看到它就不再 resubmit，在飞数开始自然收敛。
-  //    同时唤醒可能还在 WaitForSendCapacity 里等槽位的线程（正常拆除顺序下
-  //    TX 线程此时已被 join，这里是防御性兜底 —— 比如测试直接驱动通道时）。
-  shutting_down_.store(true, std::memory_order_release);
+  // 1-2. 持 submit_mutex_ 原子置停机标志并取消全部在飞传输，杜绝「取消后回调又重提交」。
+  {
+    const std::lock_guard<std::mutex> submit_guard(submit_mutex_);
+    shutting_down_.store(true, std::memory_order_release);
+
+    for (Slot& slot : rx_pool_) {
+      if (slot.transfer != nullptr) {
+        const int rc = ::libusb_cancel_transfer(slot.transfer);
+        if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_NOT_FOUND) {
+          TETHERKIT_DEBUG_TR(Msg::kUsbCancelBulkInReturned, ::libusb_error_name(rc));
+        }
+      }
+    }
+    for (Slot& slot : tx_pool_) {
+      if (slot.transfer != nullptr) {
+        const int rc = ::libusb_cancel_transfer(slot.transfer);
+        if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_NOT_FOUND) {
+          TETHERKIT_DEBUG_TR(Msg::kUsbCancelBulkOutReturned, ::libusb_error_name(rc));
+        }
+      }
+    }
+  }
   { const std::lock_guard<std::mutex> guard(send_capacity_mutex_); }
   send_capacity_cv_.notify_all();
-
-  // 2. 取消在飞传输。
-  //
-  // darwin 上 libusb_cancel_transfer 是 AbortPipe，会取消**该端点上所有**在飞
-  // 传输，所以每个端点其实只需调一次；这里逐个调是幂等且更清晰的写法。
-  // LIBUSB_ERROR_NOT_FOUND 表示它本来就不在飞，属于正常情况。
-  for (Slot& slot : rx_pool_) {
-    if (slot.transfer != nullptr) {
-      const int rc = ::libusb_cancel_transfer(slot.transfer);
-      if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_NOT_FOUND) {
-        TETHERKIT_DEBUG_TR(Msg::kUsbCancelBulkInReturned, ::libusb_error_name(rc));
-      }
-    }
-  }
-  for (Slot& slot : tx_pool_) {
-    if (slot.transfer != nullptr) {
-      const int rc = ::libusb_cancel_transfer(slot.transfer);
-      if (rc != LIBUSB_SUCCESS && rc != LIBUSB_ERROR_NOT_FOUND) {
-        TETHERKIT_DEBUG_TR(Msg::kUsbCancelBulkOutReturned, ::libusb_error_name(rc));
-      }
-    }
-  }
 
   // 3. 等在飞计数归零。**这一步是避免 use-after-free 的关键** ——
   //    必须等到每个回调都跑完，才能释放 transfer 与缓冲。
@@ -581,12 +616,21 @@ void UsbDataChannel::Shutdown() {
       const std::uint32_t stuck = outstanding_.load(std::memory_order_acquire);
       TETHERKIT_ERROR_TR(Msg::kUsbTransferReclaimTimeout, stuck,
                          (stuck * config_.rx_transfer_bytes) / 1024);
-      // 把 transfer 指针清空，让 FreePool 跳过它们。
+      // 把 gate 标为失活并脱离所有权（迟到的回调会自己 delete gate），再清空
+      // transfer/buffer 指针让 FreePool 跳过它们。
       for (Slot& slot : rx_pool_) {
+        if (slot.gate != nullptr) {
+          slot.gate->alive.store(false, std::memory_order_release);
+          slot.gate = nullptr;
+        }
         slot.transfer = nullptr;
         slot.buffer = nullptr;
       }
       for (Slot& slot : tx_pool_) {
+        if (slot.gate != nullptr) {
+          slot.gate->alive.store(false, std::memory_order_release);
+          slot.gate = nullptr;
+        }
         slot.transfer = nullptr;
         slot.buffer = nullptr;
       }

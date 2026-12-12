@@ -512,6 +512,11 @@ TETHERKIT_MESSAGE(kUsbBulkInFailed, "bulk IN 传输失败：status={}，继续�
                   "bulk IN transfer failed: status={}; retrying")
 TETHERKIT_MESSAGE(kUsbBulkInResubmitFailed, "重新提交 bulk IN 传输失败：{}",
                   "failed to resubmit a bulk IN transfer: {}")
+TETHERKIT_MESSAGE(kUsbBulkInPoolExhausted,
+                  "bulk IN 传输池已全部退役（没有在飞传输，RX 不会再有任何进展），"
+                  "按设备断开处理以重建数据通道",
+                  "every bulk IN transfer has retired (nothing left in flight, so RX can never "
+                  "make progress again); treating it as a disconnect to rebuild the data channel")
 TETHERKIT_MESSAGE(kUsbDataChannelShuttingDown, "数据通道正在停机，拒绝发送",
                   "the data channel is shutting down; refusing to send")
 TETHERKIT_MESSAGE(kUsbReturnTxSlotFailed, "归还 TX 槽位 {} 失败（这不应该发生）",

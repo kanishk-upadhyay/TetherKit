@@ -340,9 +340,7 @@ struct CurrentDefaultRoute {
     while (!gw.empty() && (gw.back() == ' ' || gw.back() == '\r')) {
       gw.pop_back();
     }
-    if (IsValidIpv4(gw)) {
-      info.gateway = gw;
-    }
+    info.gateway = gw;
   }
 
   if (const auto if_pos = output.find("interface: "); if_pos != std::string_view::npos) {
@@ -403,13 +401,12 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
 
 /// 把**全局**默认路由改到指定网关。
 [[nodiscard]] Status PromoteToGlobalDefaultRoute(std::string_view router) {
-  // 记录改动前的默认网关（只要它不是当前要设的 router，且不属于 feth 网卡自身）
-  {
-    const std::lock_guard<std::mutex> guard(g_global_route_mutex);
-    if (const auto current = QueryCurrentDefaultRoute(); current.has_value()) {
-      if (current->gateway != router && !current->interface.starts_with("feth")) {
-        g_previous_global_router = current->gateway;
-      }
+  // 记录改动前的默认网关（只要它不是当前要设的 router，且不属于 feth 网卡自身，且为有效 IPv4）
+  if (const auto current = QueryCurrentDefaultRoute(); current.has_value()) {
+    if (IsValidIpv4(current->gateway) && current->gateway != router &&
+        !current->interface.starts_with("feth")) {
+      const std::lock_guard<std::mutex> guard(g_global_route_mutex);
+      g_previous_global_router = current->gateway;
     }
   }
 
@@ -484,7 +481,8 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
 [[nodiscard]] Status ApplyDhcp(std::string_view interface_name, bool set_default_route) {
   TETHERKIT_INFO("正在为 {} 配置 DHCP（set_default_route={}）", interface_name, set_default_route);
   const bool was_supervising = GlobalRouteSupervisor().IsRunning();
-  if (was_supervising) {
+  const bool paused_by_us = was_supervising && !GlobalRouteSupervisor().IsPaused();
+  if (paused_by_us) {
     GlobalRouteSupervisor().SetPaused(true);
   }
   struct ResumeSupervisorOnExit {
@@ -494,7 +492,7 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
         GlobalRouteSupervisor().SetPaused(false);
       }
     }
-  } resume_guard{was_supervising};
+  } resume_guard{paused_by_us};
 
   // 已经是 DHCP 且仍持有地址：这是重连或重复 apply 的常态。
   //
@@ -530,15 +528,7 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
                      *existing_router);
       return tetherkit::Ok();
     }
-    if (was_supervising) {
-      // 守护器本来就在跑：不要拆租约，解冻后它会用上一次的网关继续修复。
-      TETHERKIT_WARN("{} 已有 DHCP 地址但读不到网关，保留地址并等待路由守护器修复", interface_name);
-      return tetherkit::Ok();
-    }
-    // 守护器没在跑，没人会用上一次的网关补路由。此刻「保留租约」等于把
-    // 「默认路由没设上」谎报成成功，所以回退到标准的重新申请流程 —— 这是
-    // 唯一既能拿到 router、又能如实报告失败的路。
-    TETHERKIT_WARN("{} 已有 DHCP 地址但读不到网关且没有守护器，重新申请租约", interface_name);
+    TETHERKIT_WARN("{} 已有 DHCP 地址但读不到网关，重新申请租约", interface_name);
   }
 
   // 若网卡上已有旧租约（例如从静态切到 DHCP，或重连换了 MAC），先 NONE 再 DHCP
@@ -623,6 +613,20 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
     dns_servers.emplace_back(server);
   }
 
+  const bool paused_by_us =
+      GlobalRouteSupervisor().IsRunning() && !GlobalRouteSupervisor().IsPaused();
+  if (paused_by_us) {
+    GlobalRouteSupervisor().SetPaused(true);
+  }
+  struct ResumeSupervisorOnExit {
+    bool active;
+    ~ResumeSupervisorOnExit() {
+      if (active) {
+        GlobalRouteSupervisor().SetPaused(false);
+      }
+    }
+  } resume_guard{paused_by_us};
+
   // 地址仍然经 IPConfiguration 下发，理由见文件头。
   TETHERKIT_RETURN_IF_ERROR(RunOrFail(
       kIpconfigPath,
@@ -633,12 +637,15 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
     TETHERKIT_RETURN_IF_ERROR(InstallScopedDefaultRoute(interface_name, router));
     if (config.set_default_route) {
       TETHERKIT_RETURN_IF_ERROR(PromoteToGlobalDefaultRoute(router));
+      resume_guard.active = false;
       GlobalRouteSupervisor().StartOrUpdate(std::string{interface_name}, std::string{router});
     } else {
+      resume_guard.active = false;
       GlobalRouteSupervisor().Stop();
       ClearGlobalDefaultRoute(interface_name);
     }
   } else if (!config.set_default_route) {
+    resume_guard.active = false;
     GlobalRouteSupervisor().Stop();
     ClearGlobalDefaultRoute(interface_name);
   }
@@ -852,19 +859,20 @@ void SetGlobalRouteSupervisorPaused(bool paused) {
 }
 
 void StopGlobalRouteSupervisor() {
+  const std::string iface = GlobalRouteSupervisor().DesiredInterface();
   GlobalRouteSupervisor().Stop();
   bool had_installed = false;
   {
     const std::lock_guard<std::mutex> guard(g_global_route_mutex);
     had_installed = !g_installed_global_router.empty() || !g_previous_global_router.empty();
   }
-  if (had_installed) {
-    ClearGlobalDefaultRoute({});
+  if (had_installed || !iface.empty()) {
+    ClearGlobalDefaultRoute(iface);
   }
 }
 
 void RestoreGlobalDefaultRoute() {
-  ClearGlobalDefaultRoute({});
+  ClearGlobalDefaultRoute(GlobalRouteSupervisor().DesiredInterface());
 }
 
 }  // namespace tetherkit::capi

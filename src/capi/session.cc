@@ -72,14 +72,18 @@ class EventRing final : public tetherkit::core::RuntimeEventSink {
   /// 由控制线程调用。
   void OnRuntimeEvent(const RuntimeEvent& event) noexcept override {
     if (event.kind == RuntimeEvent::Kind::kRunState) {
-      const auto next = static_cast<RunState>(event.b);
-      if (next == RunState::kReconnecting) {
-        tetherkit::capi::SetGlobalRouteSupervisorPaused(true);
-      } else if (next == RunState::kRunning) {
-        tetherkit::capi::SetGlobalRouteSupervisorPaused(false);
-      } else if (next == RunState::kStopping || next == RunState::kStopped ||
-                 next == RunState::kFailed) {
-        tetherkit::capi::StopGlobalRouteSupervisor();
+      try {
+        const auto next = static_cast<RunState>(event.b);
+        if (next == RunState::kReconnecting) {
+          tetherkit::capi::SetGlobalRouteSupervisorPaused(true);
+        } else if (next == RunState::kRunning) {
+          tetherkit::capi::SetGlobalRouteSupervisorPaused(false);
+        } else if (next == RunState::kStopping || next == RunState::kStopped ||
+                   next == RunState::kFailed) {
+          tetherkit::capi::StopGlobalRouteSupervisor();
+        }
+      } catch (...) {
+        // noexcept 接口边界：路由守护联动异常绝不能触发 std::terminate。
       }
     }
 

@@ -559,7 +559,14 @@ Status StateMachine::Poll() {
     if (consecutive_keepalive_failures_ >= config_.keepalive_failure_threshold) {
       Error fatal = std::move(exchange).error().WithContext(
           Tr(Msg::kRndisKeepAliveDeadLink, consecutive_keepalive_failures_));
-      observer_->OnFatalError(fatal);
+      // libusb 传输层断开（NO_DEVICE/NOT_FOUND/IO/PIPE）交给上层 Runtime 走自动重连；
+      // 不在这里调 OnFatalError 置位 fatal_error_，否则 HandleDeviceLost 会在第 1 次就退出。
+      const bool is_usb_transport_error =
+          fatal.Domain() == ErrorDomain::kLibUsb &&
+          (fatal.Code() == -1 || fatal.Code() == -4 || fatal.Code() == -5 || fatal.Code() == -9);
+      if (!is_usb_transport_error) {
+        observer_->OnFatalError(fatal);
+      }
       return std::unexpected(std::move(fatal));
     }
     return Ok();  // 还没到阈值，下个周期再试
