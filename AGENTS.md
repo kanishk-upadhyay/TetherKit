@@ -248,10 +248,12 @@ Swift 的 C++ 互操作吞不下，所以 C ABI 这一层不可省。
 | 33 | `chore(release): v0.1.5 —— 组件版本对不上时可一键更新` | ✅ | 协议号仍是 3，旧组件照常能用；升级后管理行会提示更新，不更新也不会坏 |
 | 34 | `fix(gui): 连接 / 断开不再反复要密码（v0.1.6）` | ✅ | 日常操作改走安装脚本写入的共享权利 `com.tetherkit.control`（`shared=true`、`timeout=2147483647`，照抄 `system.preferences`）；安装 / 卸载仍用 `system.privilege.admin`；旧组件缺这条权利时 App 自动回退，helper 两种都认。协议号不变；版本号 0.1.5 → 0.1.6 让已装组件点亮「更新特权组件」，装一次即可写入授权规则 |
 | 35 | `fix(core): USB 断开后自动重连，feth 和路由保留（v0.1.6）` | ✅ | 新增 `kReconnecting` RunState（C++ 和 C ABI 同步）；`DeviceGone()` 不再直接 `RecordFatal`，而是进入 `HandleDeviceLost()`：停止数据路径但保留 `feth_pair_`（feth0/feth1、IP、路由不动），重建 `bpf_link_`（旧的被 `Interrupt()` 置位后永远返回空批次），按 VID:PID 重新枚举设备、RNDIS 握手、重建数据通道与桥接，成功后回 `kRunning`，耗尽后转 `kFailed`。GUI 把 `.reconnecting` 当成过渡态（按钮禁用、橙色提示、快速轮询，且允许点「取消重连」把会话拉回待机）。C++ 侧 `RunControlLoop` 在 `continue` 后跳过本轮统计，下一周期恢复正常 | **补丁**：`TK_RUN_FAILED` 保持 5（与旧版本兼容），`TK_RUN_RECONNECTING` 取新值 6，避免新 App 把旧 helper 的 failure=5 误解为重连态卡住界面；`TryReattach()` 失败时会释放已打开的 device_/channel，避免后续重试 claim 失败；`HandleDeviceLost()` 里 `stop_requested_` 时不记 fatal（断开时不把重连被打断当成失败）；统计基线在重连成功后重置，避免首条速率行无意义突增；重连等待改用条件变量，Disconnect 能立即唤醒而非等满 2 s |
+| 36 | `fix(core): 重连加固 + 全库审计（2026-12）` | ✅ | 重连语义收紧为「只有 `LIBUSB_ERROR_NO_DEVICE` 是硬拔线，`NOT_FOUND`/`OTHER` 需连续 8 次」；有 USB 序列号时按序列号重挂（同型号两台不会接错），序列号只对已确认的 RNDIS 候选读取；重连**绝不**改写 feth 系统侧 MAC（设备每次 USB reset 都随机化 RNDIS MAC），MAC 只在首次建对时采纳；`ApplyDhcp` 先看 `ConfigMethod=DHCP` + 已有地址，活租约直接复用并只重新提升路由（实测重连从 10 s 超时降到约 24 ms），读不到 router 时明确失败而不是假装成功；重连等待 15 s 后先把默认路由还给其它网络，重试继续；`clearFailedSession` 与其它特权方法一样要求授权；helper 协议号 3 → 4（强制重装组件）。同批审计修复：RNDIS `DataOffset` 必须落在 44 字节包头之后；RX 中「链路跳过的帧」只记一次 `dropped_oversize`；BPF 逐帧写重试 `EINTR`（`ENOBUFS`/`EAGAIN` 才放弃）；RX 错误条纹只由 `LIBUSB_TRANSFER_COMPLETED` 清零、重提交失败用独立计数；整个 bulk-IN 池退役时按设备断开触发重建（`rx_primed_` + `kUsbBulkInPoolExhausted`）；孤儿网卡销毁失败时保留登记项；路由守护自身停机后重启要先让旧线程真正退出（否则旧线程会活下来一起改路由）；libusb 事件循环遇到非 `NO_DEVICE` 错误不再退出（见第 7 节第 21 条）。验证：重连链路在真机上拔插通过，重连约 4 s、MAC 保持、租约复用；`ctest` 28/28、`swift test` 17/17 |
 
 ### 当前状态
 
-- **测试**：23 个 ctest 用例全部通过（新增 common.i18n 核对两种语言的占位符）；
+- **测试**：28 个 ctest 用例全部通过（含 common.i18n 核对两种语言的占位符、
+  重连/路由/BPF 统计等回归用例）；
   GUI 侧 `swift test` 17 个用例通过（含 LocalizationTests、HelperConstantsTests）
 - **构建**：`-Werror` 零告警；命令行、共享库、GUI 三套产物均可构建
 - **可运行**：`--version` / `--help` / `--list` 均正常；非 root 启动给出清晰提示
@@ -612,6 +614,27 @@ TX 就从 4.8 回到了 87 Mbps。
     `StartDataPath(create_feth=false)` 里在已有的 `feth1` 上重新 `BpfLink::Open()`
     一个新描述符（`interrupted_` 天然为 false）。`feth_pair_` 自己保留不变：
     feth0/feth1 接口、IP 地址、默认路由都不动，重连成功后流量立即恢复。
+
+21. **libusb 事件线程是所有完成回调的唯一驱动器，绝不能因为
+    `libusb_handle_events` 返回非 `NO_DEVICE` 错误就退出。** 事件线程一旦退出，
+    在飞传输永远不再完成：RX 静默停摆、TX 槽位永不归还，而控制面（同步 API）
+    看起来一切正常 —— 会话毫无征兆地卡死，也没有任何错误能触发重连。
+    → 正确做法是退避后继续 pump（`context.cc` 里 10..250 ms 退避，
+    错误流第一条打 ERROR、恢复后清零），只有 `RequestStop()` 才允许离开循环。
+
+22. **设备汇报的 RNDIS MAC 每次 USB reset 都可能变，别拿它当稳定标识。**
+    Android 会随机化 RNDIS MAC，重连时若照着新 MAC 去改 feth 系统侧，
+    必须 down/up 网卡，现有 IPv4 与默认路由立刻丢失，重连被放大成几十秒断网。
+    → MAC 只在首次创建 feth 时采纳，重连只记录新值、不跟随；DHCP chaddr 用
+    已采纳的稳定 MAC 才能续上原租约。同理，重挂设备优先按 USB 序列号匹配，
+    没有序列号才退回 VID:PID。
+
+23. **重复 apply DHCP 时，活租约不能拆。** 旧实现无条件
+    `ipconfig set NONE` + `DHCP`，等于把正在生效的租约主动拆掉等对面重发；
+    真机实测重连后要阻塞到 10 秒超时才恢复。判据是
+    `ConfigMethod == DHCP` **且**接口已有地址：此时只重新确认/提升默认路由
+    （router 选项可能晚到，给 1 秒窗口重试）；读不到 router 时明确失败，
+    不要返回成功让上层以为路由已经就绪。
 
 ---
 
