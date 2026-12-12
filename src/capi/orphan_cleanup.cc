@@ -13,6 +13,7 @@
 //   自己登记过的，才不会误伤。
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdio>
 #include <fstream>
@@ -23,6 +24,7 @@
 
 #include "capi_support.h"
 #include "tetherkit/capi/tetherkit_c.h"
+#include "tetherkit/common/error.h"
 #include "tetherkit/common/i18n.h"
 #include "tetherkit/common/logging.h"
 #include "tetherkit/net/feth_device.h"
@@ -140,21 +142,33 @@ tk_result_t tk_cleanup_orphan_interfaces(size_t* out_removed, tk_error_t* out_er
   }
 
   std::size_t removed = 0;
+  std::vector<std::string> remaining;
   for (const std::string& name : names) {
     // 销毁失败最常见的原因是接口已经不存在了（比如系统重启过），那正是我们
-    // 想要的结果。真正的失败只记日志，不阻断其余条目。
-    if (const auto status = tetherkit::net::DestroyInterfaceByName(name); status) {
+    // 想要的结果。真正的失败（比如 socket 打不开）必须保留登记 —— 否则那条
+    // 孤儿就永远从账上消失，再也没人清理它了。
+    const auto status = tetherkit::net::DestroyInterfaceByName(name);
+    if (status) {
       ++removed;
       continue;
     }
-    TETHERKIT_DEBUG_TR(Msg::kCapiOrphanAlreadyGone, name);
+    const tetherkit::Error& error = status.error();
+    const bool already_gone =
+        error.Domain() == tetherkit::ErrorDomain::kErrno &&
+        (error.Code() == ENOENT || error.Code() == ENXIO || error.Code() == ENODEV);
+    if (already_gone) {
+      TETHERKIT_DEBUG_TR(Msg::kCapiOrphanAlreadyGone, name);
+      continue;
+    }
+    TETHERKIT_WARN_TR(Msg::kCapiOrphanDestroyFailed, name, error.ToString());
+    remaining.push_back(name);
   }
 
-  // 收尾：能销毁的已经由回调逐行删掉了，剩下的是「本来就不在内核里」的条目，
-  // 留着只会让下次启动重复尝试，一并清空。
+  // 收尾：成功销毁的条目已由登记回调逐行删掉；这里只为「真正失败」的条目
+  // 留档，避免下次启动重复尝试已经消失的接口。
   {
     const std::lock_guard<std::mutex> guard(RegistryMutex());
-    WriteRegistry({});
+    WriteRegistry(remaining);
   }
 
   if (out_removed != nullptr) {

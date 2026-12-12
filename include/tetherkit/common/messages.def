@@ -665,6 +665,10 @@ TETHERKIT_MESSAGE(kCapiCleanupNeedsRoot, "清理残留虚拟网卡需要 root �
                   "cleaning up leftover virtual interfaces requires root")
 TETHERKIT_MESSAGE(kCapiOrphanAlreadyGone, "残留网卡 {} 已不存在或无法销毁",
                   "leftover interface {} is already gone, or cannot be destroyed")
+TETHERKIT_MESSAGE(kCapiOrphanDestroyFailed,
+                  "残留网卡 {} 这次没能销毁（{}），保留登记以便下次启动重试",
+                  "leftover interface {} could not be destroyed this time ({}); keeping it on the "
+                  "registry so the next launch retries")
 
 // --- 网卡 IP 配置 ---
 TETHERKIT_MESSAGE(kCapiInterfaceNameNull, "网卡名不能为空", "the interface name must not be empty")
