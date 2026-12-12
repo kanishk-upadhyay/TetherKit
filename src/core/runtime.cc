@@ -463,7 +463,13 @@ void Runtime::HandleDeviceLost() {
       config_.on_reconnect_grace_expired();
     }
 
-    TETHERKIT_INFO_TR(Msg::kCoreReconnectAttempt, attempt, kMaxAttempts);
+    // 重连可能持续几分钟、最多 90 次尝试；每次都打 INFO 会把 256 行的日志环
+    // 刷满，把真正有用的行挤掉。首个尝试和每 10 次打 INFO，其余降到 DEBUG。
+    if (attempt == 1 || attempt % 10 == 0) {
+      TETHERKIT_INFO_TR(Msg::kCoreReconnectAttempt, attempt, kMaxAttempts);
+    } else {
+      TETHERKIT_DEBUG_TR(Msg::kCoreReconnectAttempt, attempt, kMaxAttempts);
+    }
 
     if (TryReattach()) {
       SetRunState(RunState::kRunning);
