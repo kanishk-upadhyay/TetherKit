@@ -165,6 +165,48 @@ TEST_SUITE("capi.route_supervisor") {
     CHECK(promote_calls.load(std::memory_order_acquire) == 0);
     supervisor.Stop();
   }
+
+  TEST_CASE("RouteSupervisor can be restarted after auto-stopping") {
+    // 自动停机是工作线程**自己**把 running_ 置 false 的。重启时必须先让旧线程
+    // 真正退出再复用 stop_requested_，否则旧线程会活下来、和新的线程一起改路由。
+    std::atomic<bool> alive{true};
+    std::atomic<int> promote_calls{0};
+    RouteSupervisor supervisor(
+        []() -> std::optional<RouteSnapshot> {
+          return RouteSnapshot{.interface = "en0", .gateway = "192.168.1.1"};
+        },
+        [&](std::string_view /*router*/, std::optional<std::string_view> /*previous*/) -> bool {
+          promote_calls.fetch_add(1, std::memory_order_release);
+          return true;
+        },
+        std::chrono::milliseconds{20},
+        [&](std::string_view /*iface*/) -> bool {
+          return alive.load(std::memory_order_acquire);
+        });
+
+    supervisor.StartOrUpdate("feth0", "10.134.207.106");
+    alive.store(false, std::memory_order_release);
+    supervisor.NotifyRouteChanged();
+    const auto stop_deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (supervisor.IsRunning() && std::chrono::steady_clock::now() < stop_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    REQUIRE(!supervisor.IsRunning());
+
+    alive.store(true, std::memory_order_release);
+    promote_calls.store(0, std::memory_order_release);
+    supervisor.StartOrUpdate("feth0", "10.134.207.106");
+    CHECK(supervisor.IsRunning());
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (promote_calls.load(std::memory_order_acquire) == 0 &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    CHECK(promote_calls.load(std::memory_order_acquire) >= 1);
+    supervisor.Stop();
+    CHECK(!supervisor.IsRunning());
+  }
 }
 
 }  // namespace

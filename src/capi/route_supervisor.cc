@@ -96,14 +96,26 @@ void RouteSupervisor::StartOrUpdate(std::string interface_name, std::string rout
       return;
     }
     if (thread_.joinable()) {
+      // ⚠️ 工作线程会**自己**判定「目标接口已消失」并先把 running_ 置 false、
+      //    置 stop_requested_ 再退出。此刻它可能还没跑到循环里的退出检查。
+      //    因此这里必须让 stop_requested_ 保持 true 直到 join 完成 —— 若现在
+      //    清零（旧实现就是这样），旧线程会误以为还要继续跑，join 永远等不到
+      //    它退出，而且新旧两个线程会同时改路由。
+      stop_requested_ = true;
+      cv_.notify_all();
       stale_thread = std::move(thread_);
+    } else {
+      stop_requested_ = false;
+      wake_requested_ = false;
+      running_ = true;
     }
-    stop_requested_ = false;
-    wake_requested_ = false;
-    running_ = true;
   }
   if (stale_thread.joinable()) {
     stale_thread.join();
+    const std::lock_guard<std::mutex> guard(mutex_);
+    stop_requested_ = false;
+    wake_requested_ = false;
+    running_ = true;
   }
   const std::lock_guard<std::mutex> guard(mutex_);
   thread_ = std::thread([this] { RunLoop(); });
