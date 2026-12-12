@@ -1,6 +1,9 @@
 #include "tetherkit/usb/context.h"
 
+#include <algorithm>
+#include <chrono>
 #include <format>
+#include <thread>
 
 #include "tetherkit/common/i18n.h"
 #include "tetherkit/common/logging.h"
@@ -18,6 +21,14 @@ namespace {
 /// 这里给 250 ms 只是为了让 RequestStop() 能在一个周期内被看到。
 constexpr long kEventLoopTimeoutSeconds = 0;
 constexpr long kEventLoopTimeoutMicros = 250'000;
+
+/// 非预期错误后的退避上限。
+///
+/// 事件线程是**所有**完成回调的唯一驱动器：一旦它退出，在飞传输永远不再完成，
+/// RX 静默停摆、TX 槽位永不归还，而控制面（同步 API）看起来一切正常 —— 会话
+/// 就这么无声无息地卡死。所以这里只退避、不退出；上限 250 ms 与 handle_events
+/// 的超时对齐，停机延迟因此仍有界。
+constexpr std::uint32_t kEventLoopErrorBackoffMaxMillis = 250;
 
 }  // namespace
 
@@ -85,13 +96,18 @@ void Context::RunEventLoop() noexcept {
   timeout.tv_sec = kEventLoopTimeoutSeconds;
   timeout.tv_usec = kEventLoopTimeoutMicros;
 
+  std::uint32_t consecutive_errors = 0;
   while (!stop_requested_.load(std::memory_order_acquire)) {
     // 用带超时的版本而非 libusb_handle_events()：后者内部超时固定 60 秒，
     // 停机响应太慢；也不用 libusb_handle_events_completed()，因为我们的退出
     // 条件是自己的原子标志而非某个 transfer 的完成。
     const int rc = ::libusb_handle_events_timeout_completed(context_, &timeout, nullptr);
 
-    if (rc == LIBUSB_SUCCESS || rc == LIBUSB_ERROR_INTERRUPTED) {
+    if (rc == LIBUSB_SUCCESS) {
+      consecutive_errors = 0;
+      continue;
+    }
+    if (rc == LIBUSB_ERROR_INTERRUPTED) {
       continue;
     }
     if (rc == LIBUSB_ERROR_NO_DEVICE) {
@@ -99,8 +115,19 @@ void Context::RunEventLoop() noexcept {
       TETHERKIT_DEBUG_TR(Msg::kUsbEventLoopNoDevice);
       continue;
     }
-    TETHERKIT_ERROR_TR(Msg::kUsbHandleEventsFailed, ::libusb_error_name(rc), rc);
-    break;
+
+    // 非预期错误。**绝不退出循环** —— 见 kEventLoopErrorBackoffMaxMillis 的说明。
+    // 只把错误流的第一条打成 ERROR，避免持续性故障把日志刷爆；恢复成功即清零。
+    ++consecutive_errors;
+    if (consecutive_errors == 1) {
+      TETHERKIT_ERROR_TR(Msg::kUsbHandleEventsFailed, ::libusb_error_name(rc), rc);
+    } else {
+      TETHERKIT_DEBUG_TR(Msg::kUsbHandleEventsFailed, ::libusb_error_name(rc), rc);
+    }
+    const std::uint32_t backoff_millis =
+        std::min<std::uint32_t>(std::uint32_t{10} << std::min(consecutive_errors - 1, 5U),
+                                kEventLoopErrorBackoffMaxMillis);
+    std::this_thread::sleep_for(std::chrono::milliseconds(backoff_millis));
   }
 
   running_.store(false, std::memory_order_release);

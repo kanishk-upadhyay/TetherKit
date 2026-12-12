@@ -388,8 +388,8 @@ TETHERKIT_MESSAGE(kUsbUnknownVersion, "未知版本", "unknown version")
 TETHERKIT_MESSAGE(kUsbEventThreadStarted, "libusb 事件线程已启动", "libusb event thread started")
 TETHERKIT_MESSAGE(kUsbEventLoopNoDevice, "libusb 事件循环收到 NO_DEVICE，继续等待",
                   "the libusb event loop got NO_DEVICE; continuing to wait")
-TETHERKIT_MESSAGE(kUsbHandleEventsFailed, "libusb_handle_events 返回 {}（{}），事件线程退出",
-                  "libusb_handle_events returned {} ({}); the event thread is exiting")
+TETHERKIT_MESSAGE(kUsbHandleEventsFailed, "libusb_handle_events 返回 {}（{}），退避后重试",
+                  "libusb_handle_events returned {} ({}); retrying after backoff")
 TETHERKIT_MESSAGE(kUsbEventThreadExited, "libusb 事件线程已退出", "libusb event thread exited")
 
 // --- 设备发现与声明 ---
