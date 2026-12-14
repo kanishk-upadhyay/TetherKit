@@ -60,6 +60,7 @@ struct StatusHeroCard: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(model.isBusy)
             }
         } else if !model.status.deviceDescription.isEmpty {
             Text(deviceSummary)

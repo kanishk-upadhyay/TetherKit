@@ -52,7 +52,8 @@ public enum HelperConstants {
     ///   2 —— 特权方法的应答从 (String?) 改成 (String?, Bool)，区分授权失败
     ///   3 —— 新增 setLanguage，让 helper 的提示与库日志跟随界面语言
     ///   4 —— 重连后的 DHCP 续租改由 helper 负责，且复用现有租约（不再先 NONE）
-    public static let protocolRevision = 4
+    ///   5 —— clearFailedSession 改为无授权清理终端会话壳
+    public static let protocolRevision = 5
 
     /// 把修订号编进版本串。
     ///

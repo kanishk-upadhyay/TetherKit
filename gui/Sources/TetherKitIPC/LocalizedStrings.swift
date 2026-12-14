@@ -102,6 +102,7 @@ public enum L10nKey: String, CaseIterable, Sendable {
     // MARK: - helper 客户端（HelperClient.swift / HelperInstaller.swift）
 
     case helperConnectFailed
+    case helperRequestTimedOut
     case helperReplyUnparsable
     case installerNoPayload
     case installerAPIUnavailable
@@ -409,6 +410,8 @@ extension L10nKey {
 
         case .helperConnectFailed:
             return ("无法连接到特权组件：%@", "Cannot reach the privileged helper: %@")
+        case .helperRequestTimedOut:
+            return ("特权组件响应超时", "Helper request timed out")
         case .helperReplyUnparsable:
             return ("特权组件的应答无法解析，可能是版本不一致",
                     "The helper's reply could not be parsed; the versions may not match")

@@ -125,7 +125,7 @@ final class HelperClient {
         try await withCheckedThrowingContinuation { continuation in
             let guarded = ContinuationGuard(continuation)
             let timeoutWork = DispatchWorkItem {
-                guarded.resume(throwing: Failure.unreachable("Helper request timed out"))
+                guarded.resume(throwing: Failure.unreachable(L(.helperRequestTimedOut)))
             }
             guarded.attachTimeout(timeoutWork)
             DispatchQueue.global(qos: .utility).asyncAfter(
@@ -250,9 +250,9 @@ final class HelperClient {
         }
     }
 
-    func clearFailedSession(authorization: Data) async throws {
+    func clearFailedSession() async throws {
         try await invokeVoid { proxy, guarded in
-            proxy.clearFailedSession(authorization: authorization) { message, authorizationFailed in
+            proxy.clearFailedSession { message, authorizationFailed in
                 Self.finish(message, authorizationFailed, guarded)
             }
         }

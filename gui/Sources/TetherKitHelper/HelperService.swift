@@ -29,6 +29,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     private var lastAppliedNetwork: (interface: String, configuration: NetworkConfiguration)?
     private var sawReconnecting = false
     private var reconnectReapplyInFlight = false
+    private var reconnectWatchTimer: DispatchSourceTimer?
     /// 尚未被 App 取走的提示。
     private var pendingNotices: [String] = []
 
@@ -107,16 +108,14 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
 
     // MARK: - 需要授权的特权接口
 
-    func clearFailedSession(authorization: Data, reply: @escaping (String?, Bool) -> Void) {
-        guard authorize(authorization, reply: reply) else {
-            return
-        }
+    func clearFailedSession(reply: @escaping (String?, Bool) -> Void) {
         lifecycleQueue.async { [weak self] in
             guard let self else {
                 reply(L(.helperSessionStopped), false)
                 return
             }
             guard let existing = self.withState({ $0 }) else {
+                self.stateLock.withLock { self.stopReconnectWatcherLocked() }
                 reply(nil, false)
                 return
             }
@@ -131,6 +130,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                 self.lastAppliedNetwork = nil
                 self.sawReconnecting = false
                 self.reconnectReapplyInFlight = false
+                self.stopReconnectWatcherLocked()
             }
             reply(nil, false)
         }
@@ -159,7 +159,13 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                     return
                 }
                 existing.stop()  // 幂等，只是保险
-                self.stateLock.withLock { self.session = nil }
+                self.stateLock.withLock {
+                    self.session = nil
+                    self.lastAppliedNetwork = nil
+                    self.sawReconnecting = false
+                    self.reconnectReapplyInFlight = false
+                    self.stopReconnectWatcherLocked()
+                }
             }
 
             // 从构造到 start() 返回的整个握手期间把「设备已被持有」亮出来，
@@ -180,6 +186,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                 let abortedDuringStart = self.stateLock.withLock { () -> Bool in
                     if self.shuttingDown { return true }
                     self.session = session
+                    self.startReconnectWatcherLocked()
                     return false
                 }
                 if abortedDuringStart {
@@ -211,6 +218,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                     self.lastAppliedNetwork = nil
                     self.sawReconnecting = false
                     self.reconnectReapplyInFlight = false
+                    self.stopReconnectWatcherLocked()
                 }
                 return self.session
             }
@@ -254,6 +262,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                     try? NetworkConfigurator.clear(interface: interface)
                 } else {
                     self.stateLock.withLock {
+                        self.sawReconnecting = false
                         self.lastAppliedNetwork = configuration.mode == .none
                             ? nil
                             : (interface: interface, configuration: configuration)
@@ -285,6 +294,7 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                     self.lastAppliedNetwork = nil
                     self.sawReconnecting = false
                     self.reconnectReapplyInFlight = false
+                    self.stopReconnectWatcherLocked()
                 }
                 return self.session
             }
@@ -296,6 +306,26 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
     }
 
     // MARK: - 内部工具
+
+    private func startReconnectWatcherLocked() {
+        stopReconnectWatcherLocked()
+        let timer = DispatchSource.makeTimerSource(queue: lifecycleQueue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let status = self.withState { $0?.status() }
+            if let status {
+                self.handleReconnectAutoReapplyIfNeeded(for: status)
+            }
+        }
+        timer.resume()
+        reconnectWatchTimer = timer
+    }
+
+    private func stopReconnectWatcherLocked() {
+        reconnectWatchTimer?.cancel()
+        reconnectWatchTimer = nil
+    }
 
     /// 当会话从重连恢复到运行态时，在 helper 侧直接按上次成功的配置续租 DHCP/恢复路由，
     /// 不依赖 GUI 轮询窗口或缓存授权令牌。

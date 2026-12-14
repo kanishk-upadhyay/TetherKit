@@ -70,10 +70,7 @@ import Foundation
     /// 把它当成某个碰巧存在的枚举值。
     func setLanguage(_ rawValue: String, reply: @escaping () -> Void)
 
-    /// 清理已处于终端状态（failed / stopped）的旧会话壳。
-    ///
-    /// 需要授权：它虽然只影响一个已结束的会话，但它会清掉缓存的网络状态，
-    /// 与本协议其余特权方法保持一致，避免任何本机进程都能改 helper 的状态。
+    /// 清理已处于终端状态（failed / stopped）的旧会话壳，不要求授权。
     /// 若会话仍在运行或重连中则拒绝清理并返回错误。
-    func clearFailedSession(authorization: Data, reply: @escaping (String?, Bool) -> Void)
+    func clearFailedSession(reply: @escaping (String?, Bool) -> Void)
 }

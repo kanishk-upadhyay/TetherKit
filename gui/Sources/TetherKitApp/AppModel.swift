@@ -408,16 +408,23 @@ final class AppModel {
             autoApplyAttempts += 1
             let epoch = autoApplyEpoch
             Task {
-                defer { isAutoApplying = false }
                 let succeeded = await applyNetworkConfiguration(isAutomatic: true)
-                guard epoch == self.autoApplyEpoch else { return }
+                guard epoch == self.autoApplyEpoch else {
+                    isAutoApplying = false
+                    return
+                }
                 if !succeeded {
                     if autoApplyAttempts >= Self.maxAutoApplyAttempts {
                         suppressAutoApplyForCurrentSession = true
+                        isAutoApplying = false
                     } else {
-                        // 若 DHCP 服务端响应较慢，等待 2 秒后允许再试一次（最多共 2 次）
+                        // 若 DHCP 服务端响应较慢，等待 2 秒后允许再试一次（最多共 2 次），
+                        // 但不把 isAutoApplying 拖过整个睡眠期以免阻塞新会话。
                         try? await Task.sleep(for: .seconds(2))
+                        isAutoApplying = false
                     }
+                } else {
+                    isAutoApplying = false
                 }
             }
         }
@@ -564,16 +571,16 @@ final class AppModel {
         }
     }
 
-    /// 清除错误状态并将界面重置回就绪/待机。
-    ///
-    /// 清理会话壳本身不改网络，但它与本协议其余特权方法一样要求凭据 ——
-    /// 不再留一个任何本机进程都能调用的无授权入口。
+    /// 清除错误状态并将界面重置回就绪/待机（无需重新授权）。
     func dismissError() async {
-        let cleared = await authorized { [self] authorization in
-            try await client.clearFailedSession(authorization: authorization)
-        }
-        if cleared {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            try await client.clearFailedSession()
             status = .idle
+        } catch {
+            alertMessage = error.localizedDescription
         }
         await refresh()
     }
@@ -596,15 +603,25 @@ final class AppModel {
             return false
         }
 
-        if !isAutomatic {
-            suppressAutoApplyForCurrentSession = false
-            isBusy = true
-        }
-        defer {
-            if !isAutomatic {
-                isBusy = false
+        if isAutomatic {
+            guard let token = cachedAuthorization else { return false }
+            do {
+                try await client.applyNetwork(authorization: token.externalForm,
+                                              interface: interface,
+                                              configuration: networkConfiguration)
+                networkState = (try? await client.queryNetwork(interface: interface)) ?? .empty
+                return true
+            } catch let failure as HelperClient.Failure where failure.isAuthorizationProblem {
+                cachedAuthorization = nil
+                return false
+            } catch {
+                return false
             }
         }
+
+        suppressAutoApplyForCurrentSession = false
+        isBusy = true
+        defer { isBusy = false }
 
         return await authorized { [self] authorization in
             try await client.applyNetwork(authorization: authorization, interface: interface,

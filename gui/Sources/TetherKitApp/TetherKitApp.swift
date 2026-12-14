@@ -37,7 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.makeKeyAndOrderFront(nil)
             window.orderFrontRegardless()
         }
-        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        NSApp.activate()
     }
 }
 
@@ -166,7 +166,6 @@ private struct LanguageMenu: View {
 /// 主窗口的根视图：内容 + 生命周期钩子。
 private struct MainWindowRoot: View {
     var model: AppModel
-    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         ContentView(model: model)
