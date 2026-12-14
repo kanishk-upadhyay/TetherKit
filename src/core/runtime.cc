@@ -424,7 +424,7 @@ void Runtime::HandleDeviceLost() {
   SetRunState(RunState::kReconnecting);
   TETHERKIT_WARN_TR(Msg::kCoreDeviceLost);
 
-  constexpr std::uint32_t kMaxAttempts = 90;   // 约 5 分钟（阶梯退避）
+  constexpr std::uint32_t kMaxAttempts = 30;   // 约 42 秒（阶梯退避）
   const auto backoff_millis = [](std::uint32_t attempt) -> std::uint32_t {
     if (attempt <= 5) {
       return 500;

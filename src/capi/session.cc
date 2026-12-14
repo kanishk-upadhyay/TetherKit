@@ -76,6 +76,7 @@ class EventRing final : public tetherkit::core::RuntimeEventSink {
         const auto next = static_cast<RunState>(event.b);
         if (next == RunState::kReconnecting) {
           tetherkit::capi::SetGlobalRouteSupervisorPaused(true);
+          tetherkit::capi::RestoreGlobalDefaultRoute();
         } else if (next == RunState::kRunning) {
           tetherkit::capi::SetGlobalRouteSupervisorPaused(false);
         } else if (next == RunState::kStopping || next == RunState::kStopped ||

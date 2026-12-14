@@ -190,7 +190,7 @@ final class AppModel {
     private var autoApplyEpoch = 0
     private var isRefreshing = false
     private var helperLanguageSynced = false
-    private static let maxAutoApplyAttempts = 2
+    private static let maxAutoApplyAttempts = 3
     private static let autoApplyDefaultsKey = "TetherKitAutoApplyNetwork"
 
     /// 主窗口当前是否可见。只影响轮询节奏；程序坞图标策略在视图层处理。
