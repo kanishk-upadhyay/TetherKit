@@ -255,18 +255,18 @@ final class HelperService: NSObject, TetherKitHelperProtocol {
                 reply(L(.helperInvalidNetworkInterface), false)
                 return
             }
+            self.stateLock.withLock {
+                self.sawReconnecting = false
+                self.lastAppliedNetwork = configuration.mode == .none
+                    ? nil
+                    : (interface: interface, configuration: configuration)
+            }
             do {
                 writeToStandardError("applyNetwork: \(configuration.mode.rawValue) on \(interface) (defaultRoute=\(configuration.setDefaultRoute))")
                 try NetworkConfigurator.apply(configuration, to: interface)
                 if !self.isActiveSessionInterface(interface, allowStarting: false) {
                     try? NetworkConfigurator.clear(interface: interface)
                 } else {
-                    self.stateLock.withLock {
-                        self.sawReconnecting = false
-                        self.lastAppliedNetwork = configuration.mode == .none
-                            ? nil
-                            : (interface: interface, configuration: configuration)
-                    }
                     self.appendNotices([L(.helperNetworkApplied, configuration.mode.displayName)])
                     writeToStandardError("applyNetwork: succeeded on \(interface)")
                 }

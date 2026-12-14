@@ -64,9 +64,11 @@ public enum NetworkConfigurator {
             if !server.isEmpty { servers.append(server) }
         }
 
+        let address = String(fixedCArray: raw.address)
+        let isLinkLocal = address.hasPrefix("169.254.")
         return NetworkState(
-            hasAddress: raw.has_address,
-            address: String(fixedCArray: raw.address),
+            hasAddress: raw.has_address && !isLinkLocal,
+            address: address,
             netmask: String(fixedCArray: raw.netmask),
             router: String(fixedCArray: raw.router),
             dnsServers: servers,

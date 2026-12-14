@@ -159,6 +159,15 @@ constexpr std::chrono::milliseconds kLiveLeaseRouterWait{1000};
   return result;
 }
 
+[[nodiscard]] bool IsLinkLocalIpv4(std::string_view address) noexcept {
+  return address.starts_with("169.254.");
+}
+
+[[nodiscard]] bool HasRoutableIpv4(std::string_view interface_name) noexcept {
+  const auto address = QueryAddress(interface_name, SIOCGIFADDR);
+  return address.has_value() && !IsLinkLocalIpv4(*address);
+}
+
 // ---------------------------------------------------------------------------
 // SCDynamicStore 查询
 // ---------------------------------------------------------------------------
@@ -499,7 +508,8 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
   // 旧实现无条件 `ipconfig set NONE` 再 DHCP，等于把一个**还在生效**的租约
   // 主动拆掉再等对面重新分配 —— 实测重连后阻塞 10 秒超时，期间 IPv4 与默认
   // 路由都是空的。保留租约，只重新确认/提升默认路由即可。
-  const bool has_address = QueryAddress(interface_name, SIOCGIFADDR).has_value();
+  const bool has_any_address = QueryAddress(interface_name, SIOCGIFADDR).has_value();
+  const bool has_address = HasRoutableIpv4(interface_name);
   const auto config_method = QueryConfigMethod(interface_name);
   if (has_address && config_method.has_value() && *config_method == "DHCP") {
     if (!set_default_route) {
@@ -533,19 +543,18 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
 
   // 若网卡上已有旧租约（例如从静态切到 DHCP，或重连换了 MAC），先 NONE 再 DHCP
   // 才能拿到匹配新配置的租约。
-  if (has_address) {
+  if (has_any_address) {
     static_cast<void>(RunTool(kIpconfigPath, {"set", std::string{interface_name}, "NONE"}));
   }
   TETHERKIT_RETURN_IF_ERROR(
       RunOrFail(kIpconfigPath, {"set", std::string{interface_name}, "DHCP"},
                 Text(Msg::kCapiWhatStartDhcp)));
 
-  // 等租约：若需要设默认路由，同时等待 router 选项就绪，避免刚拿到 IP 还没写
-  // router 时提前退出。
+  // 等租约：忽略 169.254.x.x 链路本地地址；若需要设默认路由，同时等待 router 选项就绪。
   const auto deadline = std::chrono::steady_clock::now() + kDhcpLeaseTimeout;
   std::optional<std::string> router;
   while (std::chrono::steady_clock::now() < deadline) {
-    if (QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
+    if (HasRoutableIpv4(interface_name)) {
       if (!set_default_route) {
         break;
       }
@@ -556,7 +565,7 @@ void ClearGlobalDefaultRoute(std::string_view interface_name);
     }
     std::this_thread::sleep_for(kDhcpPollInterval);
   }
-  if (!QueryAddress(interface_name, SIOCGIFADDR).has_value()) {
+  if (!HasRoutableIpv4(interface_name)) {
     TETHERKIT_WARN("DHCP 获取 {} 地址超时（{} 秒）", interface_name, kDhcpLeaseTimeout.count());
     return std::unexpected(Error::Generic(Tr(Msg::kCapiDhcpTimeout, kDhcpLeaseTimeout.count())));
   }

@@ -331,6 +331,11 @@ void UsbDataChannel::OnReceiveComplete(Slot& slot) noexcept {
         }
       } else {
         TETHERKIT_ERROR_TR(Msg::kUsbBulkInClearHaltFailed, clear_status.error().ToString());
+        if (clear_status.error().Domain() == ErrorDomain::kLibUsb &&
+            clear_status.error().Code() == LIBUSB_ERROR_NO_DEVICE) {
+          device_gone_.store(true, std::memory_order_release);
+          should_resubmit = false;
+        }
       }
     }
     if (should_resubmit) {
