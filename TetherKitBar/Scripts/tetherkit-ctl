@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SOCK_PATH="/var/run/tetherkit.sock"
+LOG_PATH="/var/log/tetherkit.log"
+
+send_cmd() {
+  local cmd="$1"
+  if [[ ! -S "${SOCK_PATH}" ]]; then
+    echo "Error: daemon socket not found at ${SOCK_PATH}. Run Scripts/install.sh first." >&2
+    exit 1
+  fi
+  printf '%s\n' "${cmd}" | /usr/bin/nc -U -w 35 "${SOCK_PATH}"
+}
+
+case "${1:-status}" in
+  start)
+    send_cmd "start"
+    ;;
+  start-strict)
+    send_cmd "start-strict"
+    ;;
+  stop)
+    send_cmd "stop"
+    ;;
+  status|status-json)
+    send_cmd "status"
+    ;;
+  logs)
+    if [[ -f "${LOG_PATH}" ]]; then
+      tail -n 50 "${LOG_PATH}"
+    else
+      echo "No log file at ${LOG_PATH} yet." >&2
+      exit 1
+    fi
+    ;;
+  list|--list)
+    if [[ -n "${TETHERKIT_ROOT:-}" && -x "${TETHERKIT_ROOT}/build/bin/tetherkit-cli" ]]; then
+      CLI="${TETHERKIT_ROOT}/build/bin/tetherkit-cli"
+    else
+      CLI="$(command -v tetherkit-cli 2>/dev/null || true)"
+    fi
+    if [[ -z "${CLI}" || ! -x "${CLI}" ]]; then
+      echo "Error: tetherkit-cli not found. Set TETHERKIT_ROOT or install tetherkit-cli." >&2
+      exit 1
+    fi
+    exec "${CLI}" --list --lang en
+    ;;
+  -h|--help|help)
+    cat <<'EOF'
+Usage: tetherkit-ctl <command>
+  start         Connect USB tether (IPv4 split routes; smart IPv6)
+  start-strict  Connect USB tether (pause Wi-Fi IPv6 if phone is IPv4-only)
+  stop          Disconnect and clean up routes
+  status        Print JSON status from tetherkit-daemon
+  logs          Show tail of /var/log/tetherkit.log
+  list          List attached RNDIS devices (unprivileged)
+EOF
+    ;;
+  *)
+    echo "Unknown command: $1" >&2
+    exit 2
+    ;;
+esac

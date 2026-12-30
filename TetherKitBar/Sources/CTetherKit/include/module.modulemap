@@ -1,0 +1,5 @@
+module CTetherKit [system] {
+    header "tetherkit_shim.h"
+    link "tetherkit"
+    export *
+}
