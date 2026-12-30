@@ -22,6 +22,7 @@
 // 「一次 write() 发一帧」变成两次，反而更慢。
 #pragma once
 
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -111,6 +112,7 @@ class FrameRing {
     assert(length <= max_frame_bytes_);
     StoreLength(pending_write_index_, length);
     cursor_.PublishWrite();
+    NotifyConsumer();
   }
 
   /// 便捷入口：拷贝一整帧进队列。成功返回 true，队列满或帧超长返回 false。
@@ -192,6 +194,7 @@ class FrameRing {
     void Publish() noexcept {
       if (staged_ != 0) {
         ring_->cursor_.PublishWrite(staged_);
+        ring_->NotifyConsumer();
         published_ += staged_;
         staged_ = 0;
       }
@@ -300,6 +303,31 @@ class FrameRing {
   [[nodiscard]] BatchRead BeginBatchRead() noexcept { return BatchRead{*this}; }
 
   // ---------------------------------------------------------------------------
+  // 空闲等待 / 唤醒（C++20 atomic::wait，macOS 上落到 __ulock_wait/__ulock_wake）
+  // ---------------------------------------------------------------------------
+
+  [[nodiscard]] std::uint32_t LoadNotifyVersion() const noexcept {
+    return notify_version_.load(std::memory_order_acquire);
+  }
+
+  /// 仅当消费者处于等待状态时才发出 notify_one，避免满载热路径上的系统调用开销。
+  void NotifyConsumer() noexcept {
+    notify_version_.fetch_add(1, std::memory_order_seq_cst);
+    if (consumer_waiting_.load(std::memory_order_seq_cst)) {
+      notify_version_.notify_one();
+    }
+  }
+
+  /// 只有当 notify_version_ 仍等于 observed 时才真正阻塞，防止检查与等待之间丢唤醒。
+  void WaitForNotification(std::uint32_t observed) noexcept {
+    consumer_waiting_.store(true, std::memory_order_seq_cst);
+    if (notify_version_.load(std::memory_order_seq_cst) == observed) {
+      notify_version_.wait(observed, std::memory_order_acquire);
+    }
+    consumer_waiting_.store(false, std::memory_order_relaxed);
+  }
+
+  // ---------------------------------------------------------------------------
   // 观测
   // ---------------------------------------------------------------------------
 
@@ -371,6 +399,8 @@ class FrameRing {
   // 前面为 SpscCursor 做的缓存行隔离就全白费了。
   TETHERKIT_CACHE_ALIGNED std::size_t pending_write_index_ = 0;
   TETHERKIT_CACHE_ALIGNED std::size_t pending_read_index_ = 0;
+  TETHERKIT_CACHE_ALIGNED std::atomic<std::uint32_t> notify_version_{0};
+  TETHERKIT_CACHE_ALIGNED std::atomic<bool> consumer_waiting_{false};
 };
 
 }  // namespace tetherkit

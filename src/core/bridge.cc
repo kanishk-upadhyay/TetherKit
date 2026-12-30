@@ -98,6 +98,9 @@ void Bridge::Stop() {
   //     而这里是调用 Stop() 的那个线程（主线程或控制线程），安全。
   // ---------------------------------------------------------------------------
   stop_requested_.store(true, std::memory_order_release);
+  if (rx_ring_) {
+    rx_ring_->NotifyConsumer();
+  }
 
   link_->Interrupt();
 
@@ -119,6 +122,9 @@ void Bridge::Stop() {
 
 void Bridge::SetPaused(bool paused) noexcept {
   paused_.store(paused, std::memory_order_release);
+  if (rx_ring_) {
+    rx_ring_->NotifyConsumer();
+  }
   if (!paused) {
     return;
   }
@@ -151,8 +157,12 @@ void Bridge::RunReceiveInjector() noexcept {
       //
       // 置确认位是给 SetPaused(true) 看的：从这里到下一轮看见 paused_ 变回
       // false 之前，本线程不会碰 rx_ring_，所以这个确认是可信的。
+      const std::uint32_t version = rx_ring_->LoadNotifyVersion();
       rx_paused_ack_.store(true, std::memory_order_release);
-      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      if (paused_.load(std::memory_order_acquire) &&
+          !stop_requested_.load(std::memory_order_acquire)) {
+        rx_ring_->WaitForNotification(version);
+      }
       continue;
     }
 
@@ -179,10 +189,15 @@ void Bridge::RunReceiveInjector() noexcept {
           std::this_thread::yield();
           continue;
         }
-        // 队列持续为空（空闲待机）：睡眠让出 CPU，避免在 Darwin/POSIX 上因
-        // sched_yield 立即返回而把单个 CPU 核心持续跑满 100%。
-        std::this_thread::sleep_for(
-            std::chrono::microseconds(config_.rx_idle_sleep_micros));
+        // 队列持续为空（空闲待机）：先记录版本号再二次确认队列/停止/暂停状态，
+        // 随后使用 C++20 atomic::wait 阻塞等待（macOS 下为 __ulock_wait），
+        // 达到 ~0% 空闲 CPU 与来包零延迟唤醒。
+        const std::uint32_t version = rx_ring_->LoadNotifyVersion();
+        if (!stop_requested_.load(std::memory_order_acquire) &&
+            !paused_.load(std::memory_order_acquire) &&
+            rx_ring_->ReadableApprox() == 0) {
+          rx_ring_->WaitForNotification(version);
+        }
         continue;
       }
       idle_spins = 0;
