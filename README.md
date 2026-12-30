@@ -31,6 +31,35 @@ connect, configure IP in three clicks — plus a command-line tool, `tetherkit-c
 
 ---
 
+## Fork Highlights: TetherKit Bar & Hardened Core (`local/unified-testing`)
+
+This fork adds **[TetherKit Bar](TetherKitBar/README.md)** — a lean, native macOS menu-bar app + socket-activated Swift root daemon (`tetherkit-daemon`) that replaces the heavy multi-window XPC app and `Authorization.swift` boilerplate — alongside a heavily hardened `libtetherkit` `0.1.6` core.
+
+- **Pure AppKit menu-bar UI (`TetherKit Bar.app`):** Instant `NSStatusItem` + `NSMenu` (zero SwiftUI lag, zero dylibs inside the `.app`, zero `tetherkit-cli` subprocess dependency), jitter-free monospaced speeds (`Full` / `Compact` / `Two-Line Fixed Width` / `Hidden`) with 64-bit `NET_RT_IFLIST2` counters, **0 wakeups/hr** when idle/hidden or asleep, exact `IOKit` RNDIS plug-in detection with opt-in auto-connect & native `UNUserNotificationCenter` banners, inline error feedback, **Details / Copy IP** submenu, and `SMAppService` Launch at Login.
+- **Native `launchd` daemon (`tetherkit-daemon`):** Links `libtetherkit.dylib` directly (zero regex log scraping), listens on an on-demand `0600` user-owned UNIX socket (`/var/run/tetherkit.sock`, zero Python, zero `sudoers` edits, zero idle root processes), and accepts only 4 literal commands (`start`, `start-strict`, `stop`, `status`).
+- **Safer, self-healing networking:** Uses **split routes** (`0.0.0.0/1` + `128.0.0.0/1`) so Wi-Fi's `default` route is never mutated; combines `SCDynamicStore` + drained `PF_ROUTE` notifications (250 ms debounce, zero `netstat` polling) with in-process `getifaddrs()` and `NET_RT_DUMP`; registers a tagged `SCPreferences` `TetherKit (fethN)` service once on start for NetworkExtension VPN compatibility; rejects `169.254.x.x` link-local and RFC 7335 `192.0.0.0/29` (464XLAT) leases; retries DHCP once at ~5 s; and supports optional Wi-Fi IPv6 pausing (`start-strict`) with automatic restore.
+- **Hardened C++ core (`0.1.6`):** Auto-reconnect without tearing down `feth` (30 attempts, MAC/lease preserved, immediate route release on unplug), C++20 `atomic::wait` idle RX blocking (PR #34), `tx_transfer_count = 16`, notification-listener UAF & event-loop resilience fixes, and `EINTR`/offset/link-local hardening.
+
+### Quick Start (TetherKit Bar)
+
+```bash
+cd TetherKitBar
+swift test --disable-sandbox
+./Scripts/build.sh
+./Scripts/install.sh
+open "/Applications/TetherKit Bar.app"
+```
+
+Prebuilt/ad-hoc signed downloads can clear macOS Gatekeeper quarantine with:
+
+```bash
+xattr -cr "/Applications/TetherKit Bar.app"
+```
+
+Full details, CLI usage (`tetherkit-ctl`), and uninstall steps: **[TetherKitBar/README.md](TetherKitBar/README.md)**.
+
+---
+
 ## Coming from HoRNDIS?
 
 If you landed here because **HoRNDIS stopped working after a macOS upgrade**, or because it
